@@ -286,7 +286,9 @@ final class PreviewPlaybackSpeedSelectionTests: XCTestCase {
 final class InspectorAvailabilityTests: XCTestCase {
     func testAudioTabIsAvailableAndNoLongerStubbed() {
         XCTAssertTrue(InspectorTab.availableCases.contains(.audio))
-        XCTAssertEqual(InspectorTab.availableCases, [.appearance, .scene, .cursor, .camera, .audio, .captions])
+        XCTAssertEqual(InspectorTab.availableCases, [
+            .appearance, .scene, .lens, .cursor, .camera, .audio, .captions, .transcript
+        ])
         XCTAssertFalse(InspectorTab.captions.isStubbed)
         XCTAssertFalse(InspectorTab.audio.isStubbed)
         XCTAssertTrue(InspectorTab.allCases.contains(.audio))
