@@ -128,12 +128,23 @@ final class CameraLayoutTests: XCTestCase {
             scene.pose = ScenePose(rotation: 180, scale: 0.55, x: 0.1)
             let pose = CameraLayoutPresentation.layout(settings, canvas: canvas,
                 crop: CGRect(origin: .zero, size: canvas), styling: .none)
+            let compositor = VideoBackgroundCompositor()
+            if layout == .screenOnly {
+                XCTAssertTrue(pose.camera.isEmpty)
+                XCTAssertEqual(pose.cameraOpacity, 0)
+                for follows in [true, false] {
+                    scene.cameraFollowsScene = follows
+                    let image = try compositor.makeComposedImage(source: source, facecam: facecam,
+                        instruction: instruction(settings: settings, scene: scene), compositionTime: 1)
+                    assertColor(image, at: CGPoint(x: canvas.width / 2, y: canvas.height / 2), red: 0, blue: 255)
+                }
+                continue
+            }
             let point = CGPoint(x: pose.camera.minX + pose.camera.width * 0.2,
                                 y: pose.camera.minY + pose.camera.height * 0.3)
             let ciPoint = CGPoint(x: point.x, y: canvas.height - point.y)
             let moved = SceneGeometry.evaluate(frame: CGRect(origin: ciPoint, size: .zero), canvas: canvas,
                 pose: scene.pose, referenceFrame: CGRect(origin: .zero, size: canvas)).topLeft
-            let compositor = VideoBackgroundCompositor()
             let following = try compositor.makeComposedImage(source: source, facecam: facecam,
                 instruction: instruction(settings: settings, scene: scene), compositionTime: 1)
             assertColor(following, at: CGPoint(x: moved.x, y: canvas.height - moved.y), red: 255, blue: 0)
