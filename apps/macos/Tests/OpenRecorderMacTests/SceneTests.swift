@@ -108,7 +108,13 @@ final class SceneTests: XCTestCase {
         }
         for mockup in MockupStyle.allCases {
             let layout = SceneMockupLayout.make(in: frame, mediaAspect: 16 / 9, style: mockup, radius: 0)
-            XCTAssertEqual(layout.content.width / layout.content.height, 16 / 9, accuracy: 0.001)
+            let expectedAspect: CGFloat = switch mockup {
+            case .phone: 1 / 2
+            case .tablet: 3 / 4
+            case .none, .browser, .window: 16 / 9
+            }
+            XCTAssertEqual(layout.content.width / layout.content.height, expectedAspect, accuracy: 0.001, "\(mockup)")
+            XCTAssertTrue(layout.frame.contains(layout.content))
             XCTAssertTrue(frame.contains(layout.frame))
         }
         XCTAssertTrue(ScenePose(tiltX: .infinity, tiltY: .nan, scale: .nan).clamped.isIdentity)

@@ -45,7 +45,7 @@ struct ContentView: View {
                     .background(WindowConfigurator(role: .cameraBubble))
             case .studio:
                 StudioWindowView(editorSession: editorSession)
-                    .background(WindowConfigurator(role: .studio))
+                    .background(WindowConfigurator(role: .studio, studioCaptureState: model.$captureState))
             }
         }
         .overlay(WindowCommandBridge(shell: model.appShell, isCameraEnabled: { model.includeCamera }).allowsHitTesting(false))
