@@ -10,8 +10,10 @@ final class ScreenCaptureAudioTrackTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let recorder = try ScreenCaptureAudioTrack(directory: directory, name: "three-minutes", outputType: .microphone)
         let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 44_100, channels: 2, interleaved: true))
+        // Each 100 ms packet contains the same 44 cycles of the 440 Hz tone.
+        let pcm = try makeTone(format: format, frameCount: 4410)
         for packet in 0..<1800 {
-            let buffer = try sample(format: format, frameCount: 4410, start: 100 + Double(packet) / 10)
+            let buffer = try sample(pcm: pcm, start: 100 + Double(packet) / 10)
             recorder.sampleQueue.sync { recorder.append(buffer) }
             // Feed faster than real time without making disk throughput the test.
             try await Task.sleep(for: .milliseconds(2))
@@ -36,7 +38,8 @@ final class ScreenCaptureAudioTrackTests: XCTestCase {
             defer { try? FileManager.default.removeItem(at: directory) }
             let recorder = try ScreenCaptureAudioTrack(directory: directory, name: "native-format", outputType: .microphone)
             let format = try XCTUnwrap(AVAudioFormat(commonFormat: common, sampleRate: rate, channels: channels, interleaved: interleaved))
-            let buffer = try sample(format: format, frameCount: Int(rate / 10), start: 100)
+            let pcm = try makeTone(format: format, frameCount: Int(rate / 10))
+            let buffer = try sample(pcm: pcm, start: 100)
             recorder.sampleQueue.sync { recorder.append(buffer) }
             await recorder.finish()
             _ = try await recorder.result()
@@ -103,7 +106,7 @@ final class ScreenCaptureAudioTrackTests: XCTestCase {
         }
     }
 
-    private func sample(format: AVAudioFormat, frameCount: Int, start: Double) throws -> CMSampleBuffer {
+    private func makeTone(format: AVAudioFormat, frameCount: Int) throws -> AVAudioPCMBuffer {
         let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)))
         pcm.frameLength = AVAudioFrameCount(frameCount)
         let buffers = UnsafeMutableAudioBufferListPointer(pcm.mutableAudioBufferList)
@@ -127,12 +130,17 @@ final class ScreenCaptureAudioTrackTests: XCTestCase {
                 }
             }
         }
+        return pcm
+    }
+
+    private func sample(pcm: AVAudioPCMBuffer, start: Double) throws -> CMSampleBuffer {
+        let format = pcm.format
         var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: Int32(format.sampleRate)),
             presentationTimeStamp: CMTime(seconds: start, preferredTimescale: Int32(format.sampleRate)), decodeTimeStamp: .invalid)
         var buffer: CMSampleBuffer?
         XCTAssertEqual(CMSampleBufferCreate(allocator: kCFAllocatorDefault, dataBuffer: nil, dataReady: false,
             makeDataReadyCallback: nil, refcon: nil, formatDescription: format.formatDescription,
-            sampleCount: frameCount, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+            sampleCount: Int(pcm.frameLength), sampleTimingEntryCount: 1, sampleTimingArray: &timing,
             sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &buffer), noErr)
         let result = try XCTUnwrap(buffer)
         XCTAssertEqual(CMSampleBufferSetDataBufferFromAudioBufferList(result, blockBufferAllocator: kCFAllocatorDefault,
