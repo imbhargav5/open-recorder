@@ -2361,43 +2361,57 @@ final class AppModelStateTests: XCTestCase {
     }
 
     func testAppWindowActionsHideAppWindowsForCaptureDoesNotHideTheWholeAppOrTheHUD() {
-        // hideAppWindowsForCapture() used to also call hideApp() (NSApp.hide(nil)) when
-        // the camera was off, hiding the whole application — including the recording
-        // HUD panel, which is deliberately kept always-on-top so the user has a way to
-        // stop the recording. NativeScreenRecorder already excludes this app's own
-        // process from the ScreenCaptureKit filter (excludingApplications:), so the
-        // app's windows never appear in the recorded output regardless of on-screen
-        // visibility — hiding the whole app was redundant and left recordings with no
-        // visible UI and no way to reach Stop.
-        //
-        // Separately, it also routed through dismissCaptureWindows(), which dismisses
-        // "hud" too — and this effect fires on both .recordingStarting and
-        // .recordingStarted, so it hid the recording HUD itself the instant recording
-        // began, every single time, leaving the ⌘R global hotkey as the only way to
-        // stop. The HUD must never be dismissed here.
-        let actions = AppWindowActions()
-        var openedWindows: [String] = []
-        var dismissedWindows: [String] = []
-        var didHideApp = false
+        for cameraEnabled in [false, true] {
+            let actions = AppWindowActions()
+            var openedWindows: [String] = []
+            var dismissedWindows: [String] = []
+            let wasHidden = NSApplication.shared.isHidden
 
-        actions.install(
-            openWindow: { openedWindows.append($0) },
-            openEditor: { _ in },
-            dismissWindow: { dismissedWindows.append($0) },
-            activateApp: {},
-            hideApp: { didHideApp = true }
-        )
-        actions.perform(NativeWindowCommand(action: .hideAppWindowsForCapture))
+            actions.install(
+                openWindow: { openedWindows.append($0) },
+                openEditor: { _ in },
+                dismissWindow: { dismissedWindows.append($0) },
+                shouldKeepCameraBubble: { cameraEnabled },
+                activateApp: {}
+            )
+            actions.perform(NativeWindowCommand(action: .hideAppWindowsForCapture))
 
-        XCTAssertTrue(openedWindows.isEmpty)
-        XCTAssertFalse(dismissedWindows.contains("hud"))
-        XCTAssertEqual(dismissedWindows, [
-            "source-selector",
-            "microphone-selector",
-            "camera-selector",
-            "camera-bubble"
-        ])
-        XCTAssertFalse(didHideApp)
+            XCTAssertTrue(openedWindows.isEmpty)
+            XCTAssertFalse(dismissedWindows.contains("hud"))
+            XCTAssertEqual(dismissedWindows, [
+                "source-selector",
+                "microphone-selector",
+                "camera-selector",
+                "camera-bubble"
+            ])
+            XCTAssertEqual(NSApplication.shared.isHidden, wasHidden)
+        }
+    }
+
+    func testCaptureRestoresOnlyPreviouslyVisibleStudioWindows() throws {
+        guard !NSScreen.screens.isEmpty else { throw XCTSkip("Studio visibility requires a display.") }
+        let model = AppModel()
+        let source = makeSource()
+        let studio = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        let view = WindowConfigurationView()
+        studio.contentView = view
+        view.observeStudioCapture(model.$captureState)
+        defer { studio.orderOut(nil) }
+
+        studio.orderFront(nil)
+        XCTAssertTrue(studio.isVisible)
+        model.setCaptureStateForTesting(.countingDownRecording(source))
+        XCTAssertFalse(studio.isVisible)
+        model.setCaptureStateForTesting(.recording(source))
+        XCTAssertFalse(studio.isVisible)
+        model.setCaptureStateForTesting(.setup(.recording))
+        XCTAssertTrue(studio.isVisible)
+
+        studio.orderOut(nil)
+        model.setCaptureStateForTesting(.countingDownRecording(source))
+        model.setCaptureStateForTesting(.setup(.recording))
+        XCTAssertFalse(studio.isVisible)
     }
 
     func testAppWindowActionsShowScreenRecordingSetupDoesNotOpenSourceSelector() {
