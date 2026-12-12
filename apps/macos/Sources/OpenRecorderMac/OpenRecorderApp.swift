@@ -309,9 +309,6 @@ final class AppWindowActions {
     private var dismissWindow: (String) -> Void = { _ in }
     private var openSettings: () -> Void = {}
     private var shouldKeepCameraBubble: () -> Bool = { false }
-    private var hideApp: () -> Void = {
-        NSApplication.shared.hide(nil)
-    }
     private var unhideApp: () -> Void = {
         NSApplication.shared.unhide(nil)
     }
@@ -328,9 +325,6 @@ final class AppWindowActions {
         activateApp: @escaping () -> Void = {
             NSApplication.shared.activate(ignoringOtherApps: true)
         },
-        hideApp: @escaping () -> Void = {
-            NSApplication.shared.hide(nil)
-        },
         unhideApp: @escaping () -> Void = {
             NSApplication.shared.unhide(nil)
         }
@@ -341,7 +335,6 @@ final class AppWindowActions {
         self.openSettings = openSettings
         self.shouldKeepCameraBubble = shouldKeepCameraBubble
         self.activateApp = activateApp
-        self.hideApp = hideApp
         self.unhideApp = unhideApp
         isInstalled = true
     }
@@ -446,11 +439,9 @@ final class AppWindowActions {
     }
 
     private func hideAppWindowsForCapture() {
-        // A live camera bubble must never leave the editor visible over the
-        // countdown or recording. Camera capture continues in the background;
-        // reopen editing only after the recording is stopped.
+        // Studio windows follow capture state separately. Hiding the entire app
+        // would also take the recording HUD and its Stop button off screen.
         dismissCaptureWindows(alwaysDismissCameraBubble: true)
-        hideApp()
     }
 }
 
