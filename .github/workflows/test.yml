@@ -5,6 +5,10 @@ on:
     branches:
       - main
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   changes:
     runs-on: ubuntu-latest
@@ -13,11 +17,8 @@ jobs:
     outputs:
       relevant: ${{ steps.filter.outputs.relevant }}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - uses: dorny/paths-filter@v3
+      # Pull request file lists come from the GitHub API.
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
           filters: |
@@ -36,15 +37,17 @@ jobs:
       fail-fast: false
       matrix:
         runner: [macos-26, macos-26-intel]
+        target: [test-macos, test-macos-release]
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
-      - name: Debug and release tests
-        run: |
-          make test-macos test-macos-release
-          python3 scripts/tests/test_macos_notarization.py
       - name: Script tests
-        run: node --test scripts/*.test.mjs
+        if: matrix.target == 'test-macos'
+        run: |
+          python3 scripts/tests/test_macos_notarization.py
+          node --test scripts/*.test.mjs
+      - name: Native tests
+        run: make ${{ matrix.target }}
 
   test:
     name: Native macOS tests
@@ -52,7 +55,7 @@ jobs:
     if: always() && needs.changes.outputs.relevant == 'true'
     runs-on: ubuntu-latest
     steps:
-      - name: Require both native architectures
+      - name: Require debug and release on both architectures
         env:
           RESULT: ${{ needs.native-tests.result }}
         run: test "$RESULT" = success

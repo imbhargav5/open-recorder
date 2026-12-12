@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -210,11 +211,15 @@ final class HUDHostWindowHidingView: NSView {
 struct WindowConfigurator: NSViewRepresentable {
     var role: NativeWindowRole
     var preferredSize: CGSize?
+    var studioCaptureState: Published<CaptureState>.Publisher?
 
     func makeNSView(context: Context) -> WindowConfigurationView {
         let view = WindowConfigurationView()
         view.role = role
         view.preferredSize = preferredSize
+        if let studioCaptureState {
+            view.observeStudioCapture(studioCaptureState)
+        }
         return view
     }
 
@@ -242,11 +247,29 @@ final class WindowConfigurationView: NSView {
             }
         }
     }
+    private var captureObservation: AnyCancellable?
+    private weak var studioHiddenForCapture: NSWindow?
+
     private var configuredRole: NativeWindowRole?
     private weak var configuredWindow: NSWindow?
     private weak var hudSpaceSyncWindow: NSWindow?
     private var activeSpaceObserver: NSObjectProtocol?
     private var pendingActiveSpaceSync: DispatchWorkItem?
+
+    func observeStudioCapture(_ states: Published<CaptureState>.Publisher) {
+        // Observe directly so an ordered-out editor can still respond to stop or cancel.
+        captureObservation = states.map(\.requiresHiddenCaptureUI).removeDuplicates()
+            .sink { [weak self] hide in
+                guard let self, self.role == .studio, let window = self.window else { return }
+                if hide && window.isVisible {
+                    self.studioHiddenForCapture = window
+                    window.orderOut(nil)
+                } else if !hide && self.studioHiddenForCapture === window {
+                    self.studioHiddenForCapture = nil
+                    window.orderFront(nil)
+                }
+            }
+    }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         if newWindow == nil {
@@ -649,7 +672,7 @@ struct WindowCommandBridge: View {
         case .hideRecordingSetup:
             dismissCaptureWindows()
         case .hideAppWindowsForCapture:
-            hideAppWindowsForCapture()
+            dismissCaptureWindows(alwaysDismissCameraBubble: true)
         case .showSourceSelector:
             NSApp.unhide(nil)
             openWindow(id: "source-selector")
@@ -698,18 +721,6 @@ struct WindowCommandBridge: View {
         if alwaysDismissCameraBubble || !isCameraEnabled() {
             dismissWindow(id: "camera-bubble")
         }
-    }
-
-    private func hideAppWindowsForCapture() {
-        // NativeScreenRecorder already excludes this app's own process from the
-        // ScreenCaptureKit filter (excludingApplications:), so the app's windows never
-        // appear in the recorded output regardless of on-screen visibility — no need to
-        // hide anything at the OS level (NSApp.hide) for that. dismissCaptureWindows()
-        // leaves "hud" alone, which matters here: this fires on both
-        // .recordingStarting and .recordingStarted, so it must not take down the
-        // recording HUD (Stop button, timer) the user needs for the rest of the
-        // recording.
-        dismissCaptureWindows()
     }
 }
 
