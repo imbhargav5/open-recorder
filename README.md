@@ -24,177 +24,292 @@ description: "Record your screen, capture screenshots, and edit videos on macOS 
   </a>
 </p>
 
+Open Recorder is a native macOS app for recording your screen and taking screenshots. Capture a display, a window, or a selected area with optional microphone, system audio, and camera tracks. Edit the project on your Mac and export it as MP4, MOV, GIF, or PNG.
+
+**[Download for macOS](https://github.com/imbhargav5/open-recorder/releases/latest)** · [First recording](#make-your-first-recording) · [Keyboard shortcuts](#keyboard-shortcuts) · [Troubleshooting](#troubleshooting) · [Build from source](#build-from-source)
+
 <p align="center">
   <img src="./open-recorder-ui.png" alt="Open Recorder Editor UI" width="100%">
 </p>
 
-Open Recorder is a macOS-only screen recorder, screenshot tool, and lightweight editor built as a native Swift app backed by a Rust service.
-
-The product uses a small native stack: Swift owns the macOS experience, capture UI, recording controls, screenshot flow, playback, and Finder/privacy integrations. Rust owns durable local service work such as app paths, project metadata, recording registration, screenshot indexing, and export bookkeeping.
-
 ## Features
 
-- Record a display, window, or interactive selected area on macOS
-- Capture screenshots from displays, windows, or selected areas
-- Choose microphone input, system audio, camera capture, cursor visibility, and click recording before capture
-- Record a facecam overlay from built-in cameras, external cameras, iPhone Continuity Camera, or Desk View cameras, and switch devices with **Change Camera...** in the capture HUD
-- Save recordings under `~/Movies/Open Recorder`
-- Save screenshots under `~/Pictures/Open Recorder`
-- Automatically create `.openrecorder` project metadata
-- Browse projects in the native project library
-- Preview recordings with the native AVKit player
-- Export recordings through the Rust service
-- Open Screen Recording privacy settings from inside the app
+- [Record a demo](#make-your-first-recording) with a teleprompter, then [switch camera layouts](#camera-layouts-and-transitions) as you present.
+- [Follow clicks with automatic zoom](#automatic-zoom), blur private information, and [generate captions locally](#local-captions-alpha).
+- [Style a screenshot](#screenshot-editor) for documentation or animate it for a short walkthrough.
+- [Reopen saved projects](#projects-and-file-locations) to revise an edit or [export another format](#export).
 
-## Editor Capabilities
+## Install on macOS
 
-Open Recorder includes a native editor for turning raw captures into shareable videos and screenshots without leaving the app.
+Open Recorder requires **macOS 15 Sequoia or later** and supports Apple silicon and Intel Macs.
 
-### Video Editor
+1. Open the [latest GitHub release](https://github.com/imbhargav5/open-recorder/releases/latest) and expand **Assets**.
+2. Download `open-recorder-macos-universal.dmg` for either processor. For a smaller, processor-specific download, choose `open-recorder-macos-arm64.dmg` for Apple silicon or `open-recorder-macos-x64.dmg` for Intel. You can check your processor in **Apple menu → About This Mac**.
+3. Open the disk image, drag **Open Recorder** into **Applications**, and launch it from there.
 
-- **Local captions (alpha)** - generate editable subtitles with local Whisper and Ollama, style the preview, and burn captions into exported videos. See [local caption setup](docs/captions.md).
+### macOS permissions
 
-- **Backgrounds** - place recordings on transparent, solid color, gradient, or bundled wallpaper backgrounds.
-- **Framing** - adjust stage padding, background blur, shadow strength, and recording corner roundness.
-- **Inset styling** - add an inset treatment around the recording with configurable amount, color, opacity, and balance.
-- **Crop and aspect controls** - crop recordings visually and preview/export them in automatic or fixed aspect layouts.
-- **Cursor overlays** - show or hide the captured cursor path, loop cursor motion, tune cursor size and smoothing, and choose from system, touch, and emphasis cursor styles.
-- **Timeline playback** - use transport controls, frame stepping, hover scrubbing, preview speed controls, and timeline zooming while editing.
-- **Zoom sections** - add manual zoom regions from the timeline, set zoom depth, and adjust X/Y focus. Adaptive automatic zoom groups recorded pointer interactions, fits magnification to their context, and plans smooth pans. Set Maximum zoom in Settings; regeneration preserves manual and edited regions. See [automatic zoom](docs/automatic-zoom.md).
-- **Clip splitting and speed changes** - split the recording at the playhead, select clips, set clip speeds from 1x to 2x, merge adjacent split points, and delete selected clips while preserving at least one playable segment.
-- **Camera layouts** - switch between the floating overlay, camera-only view, full-height split screen, and a screen with a smaller camera beside it. Set camera width from 10–70%, reverse sides, and adjust padding and gap in the Camera inspector. Choose Fit to preserve the full screen or Cover to fill its panel, match screen corners to the camera or adjust them separately, and keep the detected face centered as the camera width changes. Use the camera layout menu beside the timeline clock to start a layout at the playhead; earlier segments keep their settings. Each camera segment shows its layout and can be selected to adjust width, corners, or face centering, or right-clicked to change its layout. Drag either edge to resize a layout segment; shared boundaries move with the neighboring segment, and a complete drag is one undo step. Use Start New Camera Segment Here to vary settings within the same layout. Layout changes ease between segments in preview and export, Fit/Cover smoothly resizes the screen, and face tracking filters detection jitter. Camera and screen resizing share one rendered frame. The Frame shadow setting applies to both the screen and camera, with shadows following transition blur and fade. Open Layout transition in the Camera inspector to set duration (0–2 seconds), easing or spring bounce, blur, and fade for the incoming segment. Reset transition restores the smooth 0.42-second default with effects off; the selected duration is honored unless the entire incoming segment is shorter. Right-click a camera segment to Copy Transition, Paste Transition, or Copy to All Transitions; only transition settings change, and applying to all is one undo step. Save named transition presets in the sidebar and reuse them across projects. Blur has independent start and duration controls, measured in seconds, and always clears by the transition boundary. Layouts and transition settings save per camera clip and carry through to export.
-- **Camera clips** - when a camera track was recorded, split the camera layer independently, show or hide camera segments, place the facecam in a 3x3 position grid, and adjust camera size and border width per segment.
-- **Autosaved edits** - video styling, crop selection, cursor settings, facecam settings, and timeline edits are saved into the `.openrecorder` project metadata.
+First-run setup guides you through screen recording access. To revisit it, open **Settings → System → Review Permissions** in Open Recorder.
 
-### Screenshot Editor
+| Permission | When to grant it |
+| --- | --- |
+| Screen Recording | Required to capture the screen, windows, or areas. Relaunch Open Recorder after granting access. |
+| Microphone | When you want to record your voice or another input device. |
+| Camera | When you want a facecam track. |
+| Accessibility | Optional for shortcut support and additional cursor details. |
 
-- **Composed screenshots** - place screenshots on the same background system used by the video editor.
-- **Layer styling** - adjust background padding, background roundness, background shadow, image roundness, and image shadow separately.
-- **PNG output** - export the composed screenshot to a file or copy it directly to the clipboard.
-- **Project persistence** - screenshot styling is autosaved with the project so the composition can be reopened later.
+## Make your first recording
+
+1. Click the Open Recorder icon in the macOS menu bar and choose **New Recording**. The floating control strip (HUD) stays hidden at launch. You can bring it back with **Show Recorder**.
+2. Click **Choose Source**. Pick **Screens** for an entire display, **Windows** for one app window, or **Area** to drag a rectangle on any display.
+3. Select the inputs you need. For a narrated demo, enable the microphone. Enable system audio separately if viewers should hear the app. Turn on the camera if you want to change its layout in the editor.
+4. Press **Record**. Press **Esc** during the countdown to cancel and return to setup.
+5. Click **Stop** on the HUD or press **⌥⇧R**. Open Recorder saves the capture and opens the editor.
+6. For a first export, choose **Export → MP4**, select **1080p** and **30 FPS**, and start the export. When rendering finishes, choose where to save the file.
+
+**Reading from a script?** Open **Teleprompter script** on the HUD before you start. You can show or hide the script while recording. It stays out of the captured video.
+
+**Need an exact area?** Enable **Settings → General → Capture → Adjust selected area before capture**. Drag the corner handles to resize, use the arrow keys to move the selection (Shift moves ten pixels), and press Return to confirm. See the [capture source guide](recording/capture-sources.mdx) for multi-display and full-screen behavior.
+
+### Keyboard shortcuts
+
+These are the default global shortcuts while Open Recorder is running. Hold **Option + Shift** (⌥⇧) with the key shown.
+
+| Capture target | Take a screenshot | Open recording setup |
+| --- | --- | --- |
+| Display under the pointer | ⌥⇧3 | ⌥⇧5 |
+| Area you select | ⌥⇧4 | ⌥⇧6 |
+| Front window of the active app | ⌥⇧7 | ⌥⇧8 |
+
+**⌥⇧R** opens the recorder, starts a ready recording, cancels the countdown, or stops an active recording. Customize them in **Settings → Shortcuts** or see the [full shortcut reference](reference/keyboard-shortcuts.mdx).
+
+## Editor capabilities
+
+### Video editor
+
+| Task | How to do it |
+| --- | --- |
+| Cut a pause or speed up a slow step | Scrub or step through frames, split at the playhead, then delete the unwanted clip or set its speed from 1× to 2×. Merge adjacent clips to remove a split. |
+| Frame the recording | In **Appearance**, pick a [background](editing/backgrounds.mdx), crop, and canvas aspect ratio. **Fit and center** keeps the full crop visible. **Trim to fill** fills the canvas by trimming the edges. Adjust padding, shadow, blur, corners, and inset styling. |
+| Guide attention | Change cursor size, smoothing, style, and visibility, or loop the cursor motion. Add a zoom on the timeline and adjust its depth and focus. |
+| Hide sensitive details | Add a timed blur over the relevant area, then resize its timeline clip to cover the entire interval. Review the exported frames before sharing. |
+| Add narration | In **Audio**, record a voiceover while the video plays. Drag the voiceover clip to align it with the action. **Enhance voice** reduces background noise locally. |
+
+#### Automatic zoom
+
+Enable **Create zooms automatically** to use recorded clicks and pointer movement to frame interactions. **Maximum zoom** defaults to 2×. A limit of 1× disables automatic magnification. Use **Regenerate automatic zooms** on the timeline to rebuild the zooms while keeping manual and edited regions. Imported videos without pointer data still support manual zooms. See [how automatic zoom works](docs/automatic-zoom.md).
+
+#### Camera layouts and transitions
+
+Use **Change Camera…** on the HUD to select a built-in or external camera, Continuity Camera, or Desk View before recording. With a camera track, you can switch from a camera-only introduction to a screen demo without cutting the screen recording.
+
+1. Choose **Camera only** at the start. Move the playhead to the start of the demo and use the layout menu beside the timeline clock to switch to **Overlay**, **Split screen**, **Stacked split**, **Screen + small camera**, or **Screen only**.
+2. Select a camera segment to change its settings. Position the overlay on a 3×3 grid, adjust its size and border, or set a split panel's width, side, gap, and padding. **Fit** keeps the full screen visible. **Cover** fills the panel. Enable **Keep face centered** to follow the speaker.
+3. Drag a segment edge to move the shared boundary. Choose **Start New Camera Segment Here** to change settings while keeping the same layout.
+4. In **Layout transition**, set the incoming transition's duration (0–2 seconds), easing or spring bounce, blur, and fade. Reset restores the 0.42-second default. Right-click a segment to copy a transition to another segment or to all transitions. Save a named preset to reuse it across projects.
+
+See the [camera layout guide](editing/camera-layouts.mdx) for segment controls and examples.
+
+#### Local captions (alpha)
+
+1. In **Captions → Local AI setup**, download the multilingual Whisper base model (148 MB). The download is a one-time setup for that app variant.
+2. Choose a language or **Auto detect**, then select **Generate captions**. Transcription runs on your Mac. Ollama is optional for punctuation and capitalization cleanup.
+3. Click a timestamp to review the audio, correct the text and timing, then choose a style and position. To cut footage by selecting words, open **Transcript**.
+4. Check **Include captions** when exporting to burn the text into the video. You can reopen and edit saved captions without running Ollama.
+
+See [local caption setup](docs/captions.md) for model storage, cleanup, and troubleshooting.
+
+### Screenshot editor
+
+Choose **New Screenshot** from the menu bar or press **⌥⇧4** and drag over the area you want. Under **Settings → General → Capture**, set **After taking a screenshot** to **Open editor**, **Copy to clipboard**, or **Save to screenshots folder**. All three options save the original locally.
+
+In the editor, use the background picker, then adjust the padding, corners, and shadows of the image and background separately. The project saves your styling for later edits.
+
+| Action | Shortcut | Result |
+| --- | --- | --- |
+| **Save PNG** | ⌘S | Save the composed PNG beside the original screenshot. |
+| **Save PNG As…** | ⇧⌘S | Choose the filename and destination. |
+| **Copy PNG** | ⌘C | Copy the composition to the clipboard and keep editing. |
+
+To animate a screenshot, open **Scene → Motion**, choose **Animate**, and select a motion preset or adjust the **Start** and **End** poses. Preview the movement, then choose **Export Animation…** to save a movie or GIF.
 
 ### Export
 
-- Export styled video projects as MOV or MP4 files, or as animated GIFs.
-- Choose 480p, 720p, 1080p, or 4K output presets for movie exports.
-- Choose Low, Medium, or High MP4 quality presets.
-- Choose Medium, Large, or Original GIF sizing, 15/20/25/30 FPS, and looping behavior.
-- Exported videos and GIFs include the selected crop, background styling, inset styling, cursor overlay, timeline speed/deletion edits, zoom effects, and camera clip settings.
+Choose **Export** in the editor toolbar. The rendered output includes your crop, styling, timeline edits, cursor effects, zooms, and camera layout.
 
-## Repository Layout
+| Format | Useful for | Options |
+| --- | --- | --- |
+| MP4 | Sharing a narrated demo | 480p, 720p, 1080p, or 4K at 15, 24, 30, or 60 FPS. Low, Medium, or High quality. |
+| MOV | A QuickTime movie for further editing | Same resolutions and frame rates as MP4. |
+| GIF | A short silent walkthrough | Medium (480 px), Large (720 px), or Original at 15, 20, 25, or 30 FPS. Loop continuously or play once. |
+| PNG | Documentation and still images | Save or copy the composed screenshot. |
 
-- `apps/macos` - native SwiftUI macOS app
-- `apps/rust-service` - Rust JSON-lines service and one-shot command backend
-- `apps/landing` - Next.js landing page for the project
-- `recording`, `editing`, and `reference` - Mintlify documentation content roots for the Recording, Editing, and Reference navigation groups
-- `index.mdx` and `changelog.mdx` - root Mintlify pages for the Overview and Updates navigation groups
-- `docs.json` - Mintlify documentation configuration and navigation file
-- `.mintignore` - excludes separately deployed application source and engineering notes/generated files from Mintlify documentation assets
-- `.all-contributorsrc` - All Contributors configuration that generates the README contributor table
-- `.gitignore` - repository ignore rules for local and generated files
-- `LICENSE` - Apache License 2.0 text for the project
-- `docs` - project documentation and supporting artifacts
-- `open-recorder-ui.png` - root-level preview of the Open Recorder Editor UI embedded above
-- `CursorLoop.gif` - root-level cursor-loop demo GIF
-- `open-recorder-demo.gif` - root-level copy of the landing hero demo GIF (byte-identical to `apps/landing/public/open-recorder-demo.gif`)
-- `.github` - GitHub templates and repository automation configuration
-- `.mergify.yml` - repository Mergify configuration
-- `README.md` - project overview and repository guide
-- `licenses` - secondary MIT license notices for OpenScreen and RECORDLY
-- `scripts` - repository build, packaging, verification, and maintenance tooling
-- `Makefile` - top-level command entry point for setup, macOS build, development, packaging, testing, and cleanup
-- `package.json` - root private pnpm package manifest for repository-level scripts
-- `pnpm-lock.yaml` - root pnpm lockfile for reproducible dependency installation
-- `skills` - repository-local maintainer automation guidance
-- `CONTRIBUTING.md` - contribution guidelines for the project
-- `TRANSLATION_GUIDE.md` - contributor guide for app localization
+Movie resolution presets scale the **short edge**. For example, a 16:9 video at 1080p is 1920 × 1080, while a 9:16 video is 1080 × 1920. If you cancel the save panel after rendering, click **Save Again** to choose a destination without rendering twice.
 
-## Build From Source
+## Projects and file locations
 
-Requirements:
+Open **Show Projects** (⌘1) to return to a capture, or use **⌘O** to open a project file. The app autosaves edits into a `.openrecorder` document that refers to the original media. **Keep the source files with your backups.** The project document alone cannot recreate the recording.
 
-- macOS
-- Xcode command line tools with Swift 6.2+
-- Rust 1.93+
+| Data | Default location |
+| --- | --- |
+| Original recordings | `~/Movies/Open Recorder/` |
+| Original screenshots | `~/Pictures/Open Recorder/` |
+| Project documents and library index | `~/Library/Application Support/Open Recorder/Projects/` |
+| Downloaded speech model | `~/Library/Application Support/Open Recorder/CaptionModels/` |
 
-Install locked JavaScript dependencies and prefetch Rust crates:
+Open **Settings → General → Folders** to find your captures and projects. In Finder, press **⇧⌘G** and paste a path to open it. When backing up a project, include any separate camera or audio files and custom backgrounds. Keep their original paths intact so the editor can find them. To share a finished capture, send the exported file.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| The app is running but there are no controls | Use the menu bar icon and choose **Show Recorder**, or press **⌥⇧R** while idle. |
+| Capture stays blocked after permission was granted | Confirm access for the app variant you launched in **System Settings → Privacy & Security → Screen & System Audio Recording**, then quit and reopen it. |
+| A project shows **Media missing** | Restore the source media to its original location and reopen the project. |
+| Export reports **Source video frame is unavailable** | Check that the source plays and that custom backgrounds are accessible. Retry with the background set to **None** and frame effects disabled to isolate rendering problems. |
+| Automatic zoom produces no regions | Check that **Maximum zoom** is above 1× and that the recording contains pointer activity. Add a manual zoom if the source lacks pointer data. |
+| The local service is unavailable | Open **Settings → System → Check Service**. For a development build, rebuild the app bundle with `make dev-macos` to include the service. |
+
+See the [FAQ](reference/faq.mdx) or [report an issue](https://github.com/imbhargav5/open-recorder/issues/new/choose) with your macOS version, app version, capture source, and steps to reproduce.
+
+## Build from source
+
+### Prerequisites
+
+- macOS 15 or later and Xcode command line tools with Swift 6.2 or later
+- Rust 1.93 or later with Cargo
+- Git, Make, and Python 3 for the build and bundle verification scripts
+- CMake for packaging the bundled Whisper transcription helper, including development builds
+- Node.js and the `pnpm` version pinned in [package.json](package.json) for repository setup and the Next.js landing page
+
+### Run the development app
 
 ```bash
+git clone https://github.com/imbhargav5/open-recorder.git
+cd open-recorder
 pnpm run setup
-```
-
-Build everything:
-
-```bash
-make build-macos
-```
-
-Package a local `.app` bundle:
-
-```bash
-make package-macos
-```
-
-Run the native app:
-
-```bash
 make dev-macos
 ```
 
-Development runs as a separate macOS app:
+Setup installs the locked root and landing page dependencies and fetches Rust crates. The first app build also fetches Swift dependencies and a pinned copy of whisper.cpp. Packaging builds the speech helper. You can download the speech model later from **Captions**.
 
-- `make dev-macos` builds, installs, and launches `/Applications/Open Recorder Dev.app`
-- The development bundle identifier is `dev.openrecorder.app.dev`
-- Production packaging remains `/Applications/Open Recorder.app` with bundle identifier `dev.openrecorder.app`
-- Script entrypoints spell out their role: development scripts use `development`, production/release scripts use `production`, and shared helpers use `shared`.
-- Development signing prefers a real development certificate when one is available. Without one, the dev bundle is ad-hoc signed with a stable designated requirement for `dev.openrecorder.app.dev`, so macOS privacy grants are not pinned to each rebuilt executable hash.
+`make dev-macos` builds, installs, and launches `/Applications/Open Recorder Dev.app`. It prefers a development signing certificate and falls back to ad-hoc signing with a stable bundle requirement. Set `OPEN_RECORDER_INSTALL_DIR` to choose a different install directory.
 
-This keeps development and production installs from sharing macOS app identity, window state, and privacy permission records.
+**Development and production share the default media and project folders.** Their bundle IDs (`dev.openrecorder.app.dev` and `dev.openrecorder.app`) give them separate preferences and permission grants. Use a copy of a project when testing changes to how edits are saved, or use [Nightly](#nightly-builds) for a separate library.
 
-Run verification:
+### Build and test commands
 
-```bash
-make test-macos
-```
+Run these commands from the repository root. The [Makefile](Makefile) and [package scripts](package.json) define the available targets.
 
-The root `pnpm dev`, `pnpm build`, and `pnpm test` aliases call those same macOS Swift/Rust targets.
+| Command | What it does |
+| --- | --- |
+| `make build-macos` or `pnpm build` | Compile the debug Rust service and Swift executable without packaging or launching. |
+| `make dev-macos` or `pnpm dev` | Package, install, and launch the development app. |
+| `make package-macos-dev` | Create `release/Open Recorder Dev.app` without installing it. |
+| `make package-macos` | Create the release build at `release/Open Recorder.app` without installing it. |
+| `make test-macos` or `pnpm test` | Run the Rust and Swift debug test suites. |
+| `make test-macos-release` | Run the Rust and Swift suites with release optimizations. |
+| `make clean-macos` | Clean Cargo and Swift package build outputs. |
+| `pnpm dev:landing` | Start the Next.js development server. |
+| `pnpm lint:landing` and `pnpm build:landing` | Lint and build the landing page. |
 
-Run the landing page locally:
-
-```bash
-pnpm dev:landing
-```
-
-## Rust Service Protocol
-
-The Rust service can run as a long-lived JSON-lines process:
+For changes to the build or release scripts, run the script checks used by [CI](.github/workflows/test.yml).
 
 ```bash
-printf '%s\n' '{"id":1,"method":"health","params":{}}' | apps/rust-service/target/debug/open-recorder-service
+python3 scripts/tests/test_macos_notarization.py
+node --test scripts/*.test.mjs
 ```
 
-It also supports one-shot calls used by the Swift app:
+### Optional caption tooling
+
+Run `make build-captions` to build only the local speech helper. If CMake is outside your `PATH`, set `CMAKE_COMMAND` to its executable path. For development with local text cleanup, `make setup-local-ai` also sets up Ollama, pulls a text model, and downloads the Whisper base model. See [caption development and tests](docs/captions.md).
+
+## Repository layout
+
+The Swift app captures and renders media. It calls a bundled Rust executable to manage local files and project metadata. The landing page runs independently of the desktop app.
+
+| Where | What to look for |
+| --- | --- |
+| [macOS app](apps/macos/Sources/OpenRecorderMac) | SwiftUI and AppKit windows, capture controls, playback, timeline, and export rendering. See the [Swift tests](apps/macos/Tests/OpenRecorderMacTests). |
+| [Rust service](apps/rust-service/src/main.rs) | Request dispatch, storage paths, project documents, index recovery, and service tests. |
+| [Landing page](apps/landing) | Next.js site with its own package manifest and lockfile. |
+| [Recording](recording), [editing](editing), and [reference](reference) | User guides organized by [Mintlify navigation](docs.json), alongside the [overview](index.mdx) and [changelog](changelog.mdx). |
+| [Engineering notes](docs) | Automatic zoom, caption setup, [export benchmarking](docs/export-benchmarking.md), and the app update feed. |
+| [Scripts](scripts) and [workflows](.github/workflows) | Packaging, signing, notarization, CI, and releases. |
+
+## Rust service protocol
+
+To test the service independently of the app, build it from the repository root and send a health request.
 
 ```bash
-apps/rust-service/target/debug/open-recorder-service --oneshot paths '{}'
+cargo build --locked --manifest-path apps/rust-service/Cargo.toml
+service=apps/rust-service/target/debug/open-recorder-service
+printf '%s\n' '{"id":1,"method":"health","params":{}}' | "$service"
 ```
 
-Primary methods:
+In JSON-lines mode, each input line contains one request. The service writes one response per line and exits when standard input closes. A successful health response echoes `id`, sets `ok` to `true`, and includes the service name, version, and platform in `result`. Check `ok` for errors, including when using one-shot mode.
 
-- `health`
-- `paths`
-- `prepareRecordingFile`
-- `registerRecording`
-- `saveProject`
-- `listProjects`
-- `loadProject`
-- `forgetProject`
-- `rememberScreenshot`
-- `exportRecording`
+To create any missing default storage directories and print their paths, run the following in the same shell.
 
-## macOS Permissions
+```bash
+"$service" --oneshot paths '{}'
+```
 
-Screen recording requires macOS Screen Recording permission for the app process. In development, the Swift app can open the relevant privacy pane from Settings. After granting access, restart the app so macOS refreshes the permission state.
+| Purpose | Methods |
+| --- | --- |
+| Inspect the service and storage | `health`, `paths` |
+| Prepare and register captures | `prepareRecordingFile`, `registerRecording`, `registerScreenshot` |
+| Manage the project library | `saveProject`, `updateProject`, `listProjects`, `loadProject`, `forgetProject` |
+| Track recent screenshots | `rememberScreenshot`, `listScreenshots` |
+| Copy an existing file from `sourcePath` to `targetPath` | `exportRecording` |
+
+For changes to how edits appear in exported frames, start with the [Swift video renderer](apps/macos/Sources/OpenRecorderMac/VideoExportOptions.swift). The Rust export method only copies files.
+
+## Nightly builds
+
+Nightly is a separate app for testing a branch alongside the installed release. It uses the bundle ID `dev.openrecorder.app.nightly` and its own `OpenRecorderNightly` folders under Application Support, Movies, and Pictures. It starts with an empty library, separate permissions, and global shortcuts disabled. Choose nonconflicting shortcuts in Settings if you run both apps.
+
+Nightly has no automatic updates or default project-file association. Use its **Open** command to open an existing project. Opening the same file in two apps edits the same project. Each variant excludes itself from capture and can record the other variant.
+
+### Download a signed nightly app from GitHub
+
+1. Open [Build Nightly macOS App](https://github.com/imbhargav5/open-recorder/actions/workflows/nightly.yml). If you have workflow permissions, select **Run workflow** and choose a remote branch. Only committed changes on that branch are included.
+2. In the completed run's **Artifacts** section, download `OpenRecorderNightly-arm64-…` for Apple silicon or `OpenRecorderNightly-x64-…` for Intel.
+3. Extract the artifact, then extract the app ZIP inside it. Quit any running nightly instance and move `OpenRecorderNightly.app` to Applications.
+
+The manual workflow uses the repository's signing and notarization credentials. Artifacts include the stapled app, build metadata, and ZIP checksum and are retained for 30 days. Running it leaves GitHub releases and the production appcast unchanged.
+
+### Signed local nightly app (optional)
+
+`make run-macos-nightly` builds, Developer ID signs, notarizes, staples, installs,
+and launches `/Applications/OpenRecorderNightly.app`. Use
+`make package-macos-nightly` to produce only the bundle, or
+`make install-macos-nightly` to install without launching. Each invocation builds
+from the current checkout, including local changes, using an optimized release build.
+Quit nightly before replacing its installed bundle.
+
+Complete the following steps once on your Mac.
+
+1. Import your **Developer ID Application** certificate **and private key** into
+   Keychain Access (a `.p12` export from the signing Mac, or create a Developer ID
+   certificate through your Apple Developer account). An Apple Development
+   certificate is insufficient for this workflow.
+2. Confirm it appears in `security find-identity -v -p codesigning`.
+3. Run `xcrun notarytool store-credentials OpenRecorderNightly` and follow its
+   interactive prompts for your Apple ID, team ID, and app-specific password.
+   Credentials stay in Keychain. Do not commit or paste them into source files.
+4. Run `make run-macos-nightly`.
+
+If multiple Developer ID identities exist, select the intended certificate with
+`CODE_SIGN_IDENTITY`. A non-default signing keychain can be selected with
+`OPEN_RECORDER_SIGNING_KEYCHAIN`. Select a different notarization profile with
+`OPEN_RECORDER_NOTARY_PROFILE`. Nightly refuses missing signing credentials and
+never falls back to ad-hoc signing. Installation happens only after signature,
+notarization ticket, and Gatekeeper checks pass. Notarization requires internet.
+
+## Contributing
+
+Read the [contribution guidelines](CONTRIBUTING.md) before opening a pull request. For localization changes, follow the [translation guide](TRANSLATION_GUIDE.md). Include the checks you ran and, for visible changes, a screenshot or short recording.
 
 ## Contributors
 
@@ -246,69 +361,4 @@ Thanks to everyone who has contributed to Open Recorder. The historical acknowle
 
 ## License
 
-Open Recorder is licensed under the Apache License 2.0.
-
-### Download a signed nightly app from GitHub (recommended)
-
-In GitHub, open **Actions → Build Nightly macOS App → Run workflow**, select the
-branch to build, and start the run. Once both architecture jobs finish, download
-`OpenRecorderNightly-arm64-…` for Apple Silicon or `OpenRecorderNightly-x64-…` for
-Intel from the run's **Artifacts** section. Extract the downloaded artifact, then
-extract the app ZIP inside it and move `OpenRecorderNightly.app` to Applications.
-Quit an existing nightly instance before replacing it.
-
-The workflow reuses the production signing and Apple notarization secrets already
-configured in GitHub. It does not require signing credentials on your Mac. Each
-artifact contains a notarized, stapled app, build commit metadata, and a ZIP
-checksum; downloads are retained for 30 days. The workflow runs manually and
-neither creates a GitHub release nor changes the production appcast. GitHub only
-builds committed code on the selected remote branch, not uncommitted local edits.
-The workflow must be merged into the default branch before its Run workflow
-button becomes available.
-
-### Signed local nightly app (optional)
-
-
-`make run-macos-nightly` builds, Developer ID signs, notarizes, staples, installs,
-and launches `/Applications/OpenRecorderNightly.app`. Use
-`make package-macos-nightly` to produce only the bundle, or
-`make install-macos-nightly` to install without launching. Each invocation builds
-from the current checkout, including local changes, using an optimized release build.
-Quit nightly before replacing its installed bundle.
-
-One-time setup on your Mac:
-
-1. Import your **Developer ID Application** certificate **and private key** into
-   Keychain Access (a `.p12` export from the signing Mac, or create a Developer ID
-   certificate through your Apple Developer account). An Apple Development
-   certificate is insufficient for this workflow.
-2. Confirm it appears in `security find-identity -v -p codesigning`.
-3. Run `xcrun notarytool store-credentials OpenRecorderNightly` and follow its
-   interactive prompts for your Apple ID, team ID, and app-specific password.
-   Credentials stay in Keychain; do not commit or paste them into source files.
-4. Run `make run-macos-nightly`.
-
-If multiple Developer ID identities exist, select the intended certificate with
-`CODE_SIGN_IDENTITY`. A non-default signing keychain can be selected with
-`OPEN_RECORDER_SIGNING_KEYCHAIN`; a different notarization profile with
-`OPEN_RECORDER_NOTARY_PROFILE`. Nightly refuses missing signing credentials and
-never falls back to ad-hoc signing. Installation happens only after signature,
-notarization ticket, and Gatekeeper checks pass. Notarization requires internet.
-
-Nightly uses bundle ID `dev.openrecorder.app.nightly`, separate preferences and
-privacy grants, and `OpenRecorderNightly` folders under Application Support,
-Movies, and Pictures. No production library is copied or migrated. Global
-shortcuts start disabled; configure nonconflicting shortcuts in Settings if needed.
-Nightly has no automatic updates or default project-file association; use its
-in-app Open command to deliberately open a project. Opening the same project in
-both apps still means editing the same file.
-
-Both updated variants exclude their own app from capture while allowing the
-other variant. Nightly can record an older production app immediately; production
-can record nightly after production receives the capture-exclusion fix. The
-nightly command never replaces production or the existing Dev installation.
-
-macOS will still ask for nightly's own screen-recording, microphone, and camera
-permissions when those features are first used, and may show OS-mandated reminders.
-Keep the bundle identity and signing identity consistent across rebuilds. Signing
-and notarization establish app trust; they do not bypass privacy consent.
+Open Recorder is licensed under the [Apache License 2.0](LICENSE). See the MIT notices for [OpenScreen](licenses/LICENSE-OpenScreen) and [RECORDLY](licenses/LICENSE-RECORDLY).
