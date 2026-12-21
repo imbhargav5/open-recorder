@@ -1337,7 +1337,9 @@ final class AppModelStateTests: XCTestCase {
                 guard FileManager.default.createFile(atPath: outputURL.path, contents: Data("png".utf8)) else {
                     throw TestScreenshotError.writeFailed
                 }
-            }
+            },
+            rememberScreenshot: { _ in },
+            registerCapturedMedia: registerTestCapture
         )
         let source = makeSource()
 
@@ -1386,7 +1388,9 @@ final class AppModelStateTests: XCTestCase {
                 guard FileManager.default.createFile(atPath: outputURL.path, contents: Data("png".utf8)) else {
                     throw TestScreenshotError.writeFailed
                 }
-            }
+            },
+            rememberScreenshot: { _ in },
+            registerCapturedMedia: registerTestCapture
         )
         model.installNativeWindowCommandHandler { command in
             handledCommands.append(command)
@@ -1726,7 +1730,8 @@ final class AppModelStateTests: XCTestCase {
         model = AppModel(
             stopRecording: {
                 outputURL
-            }
+            },
+            registerCapturedMedia: registerTestCapture
         )
         model.installNativeWindowCommandHandler { command in
             handledCommands.append(command)
@@ -1799,7 +1804,8 @@ final class AppModelStateTests: XCTestCase {
             stopFacecamRecording: {
                 facecamURL
             },
-            runRecordingCountdown: { _ in }
+            runRecordingCountdown: { _ in },
+            registerCapturedMedia: registerTestCapture
         )
         let source = makeSource()
         model.includeCamera = true
@@ -2984,6 +2990,24 @@ private func makeDeleteProjectSummary(
         updatedAt: "2026-05-25T00:00:00Z",
         lastOpenedAt: "2026-05-25T00:00:00Z",
         missing: missing
+    )
+}
+
+// These capture tests exercise editor presentation with temporary media. Never
+// register that media with the running user's project or recent screenshot index.
+private func registerTestCapture(_ method: String, _ data: Data) throws -> ProjectSummary {
+    struct Capture: Decodable {
+        let path: String
+        let title: String
+        let sourceName: String
+    }
+    let capture = try JSONDecoder().decode(Capture.self, from: data)
+    let path = URL(fileURLWithPath: capture.path).deletingPathExtension().appendingPathExtension("openrecorder").path
+    return ProjectSummary(
+        id: path, title: capture.title, path: path,
+        recordingPath: method == "registerRecording" ? capture.path : nil,
+        screenshotPath: method == "registerScreenshot" ? capture.path : nil,
+        sourceName: capture.sourceName, createdAt: "1", updatedAt: "1", lastOpenedAt: "1", missing: false
     )
 }
 
