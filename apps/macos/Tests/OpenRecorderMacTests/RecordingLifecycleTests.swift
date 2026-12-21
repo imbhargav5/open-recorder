@@ -199,6 +199,62 @@ final class RecordingLifecycleTests: XCTestCase {
         }
     }
 
+    func testCompleteHeaderDoesNotHideMissingOrUndecodableVideo() async throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: directory) }
+        _ = try await AudioSynchronizationTests.makeMovie(in: directory)
+        let movie = AVURLAsset(url: directory.appendingPathComponent("video.mov"))
+        let fixture = directory.appendingPathComponent("complete.mp4")
+        let export = try XCTUnwrap(AVAssetExportSession(asset: movie, presetName: AVAssetExportPresetPassthrough))
+        export.shouldOptimizeForNetworkUse = true
+        try await export.export(to: fixture, as: .mp4)
+        let tracks = try await AVURLAsset(url: fixture).loadTracks(withMediaType: .video)
+        let track = try XCTUnwrap(tracks.first)
+        let first = try XCTUnwrap(track.makeSampleCursorAtFirstSampleInDecodeOrder()).currentSampleStorageRange
+        let last = try XCTUnwrap(track.makeSampleCursorAtLastSampleInDecodeOrder()).currentSampleStorageRange
+        let complete = try Data(contentsOf: fixture)
+        let payload = Int(first.offset)..<Int(last.offset + last.length)
+        guard payload.lowerBound >= 0, payload.upperBound <= complete.count else {
+            return XCTFail("Expected self-contained sample data")
+        }
+        var corrupt = complete
+        corrupt.resetBytes(in: payload)
+        let truncated = Data(complete.prefix(Int(last.offset)))
+
+        // Both headers advertise the full duration. The valid backup is the
+        // same length, so comparing time ranges alone would throw it away.
+        for (damage, interrupted) in [(truncated, false), (corrupt, true)] {
+            let primary = directory.appendingPathComponent("primary.mp4")
+            let backup = directory.appendingPathComponent("backup.mp4")
+            try damage.write(to: primary)
+            try complete.write(to: backup)
+            let warnings = try await NativeScreenRecorder.finalizeVideo(
+                at: primary, backup: backup, sources: [], needsSystemAudio: false,
+                startedAt: Date(), interrupted: interrupted
+            )
+            XCTAssertEqual(try Data(contentsOf: primary), complete)
+            XCTAssertEqual(warnings.contains { $0.contains("interrupted") }, interrupted)
+            XCTAssertFalse(files.fileExists(atPath: backup.path))
+            try files.removeItem(at: primary)
+        }
+
+        // Conversely, a longer backup with unreadable pictures must never
+        // displace a shorter, healthy recording.
+        let primary = directory.appendingPathComponent("short.mp4")
+        let backup = directory.appendingPathComponent("long.mp4")
+        let short = try XCTUnwrap(AVAssetExportSession(asset: movie, presetName: AVAssetExportPresetPassthrough))
+        short.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: 1, preferredTimescale: 600))
+        try await short.export(to: primary, as: .mp4)
+        let original = try Data(contentsOf: primary)
+        try corrupt.write(to: backup)
+        try await NativeScreenRecorder.finalizeVideo(
+            at: primary, backup: backup, sources: [], needsSystemAudio: false, startedAt: Date()
+        )
+        XCTAssertEqual(try Data(contentsOf: primary), original)
+    }
+
     func testFailedRecoveryDoesNotReplaceEitherInput() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

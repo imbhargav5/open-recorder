@@ -8,7 +8,9 @@ extension NativeScreenRecorder {
         let end: Double
 
         init?(_ source: ScreenCaptureAudioTrack.Result, relativeTo origin: Date) async {
-            guard let range = await NativeScreenRecorder.range(.audio, in: AVURLAsset(url: source.url)),
+            let asset = AVURLAsset(url: source.url)
+            guard let track = try? await asset.loadTracks(withMediaType: .audio).first,
+                  let range = await NativeScreenRecorder.validRange(of: track),
                   await ScreenCaptureAudioMuxer.hasAudioSamples(at: source.url, through: range.end) else { return nil }
             let offset = source.startedAt.timeIntervalSince(origin)
             self.source = source
@@ -18,16 +20,36 @@ extension NativeScreenRecorder {
         }
     }
 
-    private static func range(_ type: AVMediaType, in asset: AVURLAsset) async -> CMTimeRange? {
-        guard let track = try? await asset.loadTracks(withMediaType: type).first,
-              let range = try? await track.load(.timeRange),
+    nonisolated private static func validRange(of track: AVAssetTrack) async -> CMTimeRange? {
+        guard let range = try? await track.load(.timeRange),
               range.end.isNumeric, range.duration.isNumeric, range.duration > .zero else { return nil }
         return range
     }
 
-    private static func videoEnd(in asset: AVURLAsset) async -> Double? {
-        guard (try? await asset.load(.isPlayable)) == true else { return nil }
-        return await range(.video, in: asset)?.end.seconds
+    @concurrent
+    private static func videoEnd(at url: URL, after minimum: Double = 0, verifyFrame: Bool) async -> Double? {
+        let asset = AVURLAsset(url: url)
+        guard (try? await asset.load(.isPlayable)) == true,
+              let track = try? await asset.loadTracks(withMediaType: .video).first,
+              let range = await validRange(of: track), range.end.seconds > minimum else { return nil }
+
+        // An intact MP4 header can advertise frames beyond EOF. Check the
+        // final sample without starting a decoder on a healthy native stop.
+        if let sample = track.makeSampleCursorAtLastSampleInDecodeOrder()?.currentSampleStorageRange,
+           sample.offset >= 0, let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+            guard sample.length > 0, sample.length <= Int64(size) - sample.offset else { return nil }
+            if !verifyFrame { return range.end.seconds }
+        }
+
+        // For an interruption or a candidate replacement, check that the
+        // last picture can actually be decoded, even if the byte count fits.
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.maximumSize = CGSize(width: 64, height: 64)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.08, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = .zero
+        let last = range.end - CMTime(value: 1, timescale: range.end.timescale)
+        guard (try? await generator.image(at: last)) != nil else { return nil }
+        return range.end.seconds
     }
 
     /// Choose picture and audio independently. A complete audio stream may
@@ -38,12 +60,11 @@ extension NativeScreenRecorder {
         needsSystemAudio: Bool, startedAt: Date,
         needsMicrophone: Bool = false, interrupted: Bool = false
     ) async throws -> [String] {
-        let native = AVURLAsset(url: url)
-        let nativeEnd = await videoEnd(in: native)
+        let nativeEnd = await videoEnd(at: url, verifyFrame: interrupted)
         var picture = url
         var videoEnd = nativeEnd
-        if let backup, let end = await Self.videoEnd(in: AVURLAsset(url: backup)),
-           nativeEnd.map({ end > $0 + (interrupted ? 0 : 0.5) }) ?? true {
+        let minimum = nativeEnd.map { $0 + (interrupted ? 0 : 0.5) } ?? 0
+        if let backup, let end = await Self.videoEnd(at: backup, after: minimum, verifyFrame: true) {
             picture = backup
             videoEnd = end
         }
