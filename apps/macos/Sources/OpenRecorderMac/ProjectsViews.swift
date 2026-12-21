@@ -13,6 +13,10 @@ struct ProjectsStudioView: View {
     @State private var sortOrder = [ProjectLibraryComparator(field: .lastOpened, order: .reverse)]
 
     var body: some View {
+        let selectedProjects = ProjectLibraryQuery.projects(
+            from: model.projects, tab: selectedTab, searchText: searchText, sortOrder: sortOrder
+        )
+        let recordingCount = model.projects.count { $0.mediaKind == .video }
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 HStack(alignment: .bottom) {
@@ -56,8 +60,8 @@ struct ProjectsStudioView: View {
 
                 ProjectLibraryTabBar(
                     selection: $selectedTab,
-                    recordingCount: recordingProjects.count,
-                    screenshotCount: screenshotProjects.count
+                    recordingCount: recordingCount,
+                    screenshotCount: model.projects.count - recordingCount
                 )
 
                 HStack(spacing: 16) {
@@ -146,7 +150,7 @@ struct ProjectsStudioView: View {
                     } else if selectedProjects.isEmpty {
                         EmptyProjectsPanel(tab: selectedTab)
                     } else {
-                        projectTable
+                        projectTable(selectedProjects)
                     }
                 }
             }
@@ -184,25 +188,7 @@ struct ProjectsStudioView: View {
         }
     }
 
-    private var recordingProjects: [ProjectSummary] {
-        model.projects.filter { $0.mediaKind == .video }
-    }
-
-    private var screenshotProjects: [ProjectSummary] {
-        model.projects.filter { $0.mediaKind == .screenshot }
-    }
-
-    private var selectedProjects: [ProjectSummary] {
-        ProjectLibraryQuery.projects(
-            from: model.projects,
-            tab: selectedTab,
-            searchText: searchText,
-            sortOrder: sortOrder
-        )
-    }
-
-    @ViewBuilder
-    private var projectTable: some View {
+    private func projectTable(_ selectedProjects: [ProjectSummary]) -> some View {
         Table(selectedProjects, selection: $selectedProjectID, sortOrder: $sortOrder) {
             TableColumn("Project", sortUsing: ProjectLibraryComparator(field: .title)) { project in
                 HStack(spacing: 8) {
@@ -603,12 +589,15 @@ private struct ProjectLibraryFailureBanner: View {
 }
 
 
-func formattedProjectDate(_ value: String) -> String {
-    guard let date = projectDate(value) else { return "Unknown" }
-
+private let projectDateFormatter: DateFormatter = {
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: "en_US_POSIX")
     formatter.calendar = Calendar(identifier: .gregorian)
     formatter.dateFormat = "MMM d, h:mm a"
-    return formatter.string(from: date)
+    return formatter
+}()
+
+func formattedProjectDate(_ value: String) -> String {
+    guard let date = projectDate(value) else { return "Unknown" }
+    return projectDateFormatter.string(from: date)
 }

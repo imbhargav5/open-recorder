@@ -5,7 +5,7 @@ import OSLog
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct BackendSnapshot: Sendable {
+struct BackendSnapshot: Decodable, Sendable {
     var health: HealthPayload
     var paths: AppPaths
     var projects: [ProjectSummary]
@@ -368,20 +368,7 @@ final class AppModel: ObservableObject {
             )
         }
         self.loadBackendSnapshot = loadBackendSnapshot ?? {
-            async let health: HealthPayload = Task.detached(priority: .userInitiated) {
-                try service.call("health", as: HealthPayload.self)
-            }.value
-            async let paths: AppPaths = Task.detached(priority: .userInitiated) {
-                try service.call("paths", as: AppPaths.self)
-            }.value
-            async let projects: [ProjectSummary] = Task.detached(priority: .userInitiated) {
-                try service.call("listProjects", as: [ProjectSummary].self)
-            }.value
-            return try await BackendSnapshot(
-                health: health,
-                paths: paths,
-                projects: projects
-            )
+            try service.call("backendSnapshot", as: BackendSnapshot.self)
         }
         self.registerImportedMedia = registerImportedMedia ?? { kind, path, editorStateData in
             let title = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
@@ -660,14 +647,14 @@ final class AppModel: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.refreshCaptureDevices()
+            Task { @MainActor in self?.refreshCaptureDevices() }
         }
         NotificationCenter.default.addObserver(
             forName: AVCaptureDevice.wasDisconnectedNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.refreshCaptureDevices()
+            Task { @MainActor in self?.refreshCaptureDevices() }
         }
     }
 
@@ -877,10 +864,8 @@ final class AppModel: ObservableObject {
 
     func bootstrap() {
         presentOnboardingIfNeeded()
-        Task {
-            await refreshSources()
-            refreshCaptureDevices()
-        }
+        refreshCaptureDevices()
+        Task { await refreshSources() }
         sendAppShell(.bootstrapRequested)
     }
 
@@ -1011,14 +996,15 @@ final class AppModel: ObservableObject {
         appShell.settings.send(.serviceRefreshStarted)
 
         let loadBackendSnapshot = loadBackendSnapshot
+        let load = Task.detached(priority: .userInitiated) {
+            do {
+                return BackendLoadOutcome.success(try await loadBackendSnapshot())
+            } catch {
+                return BackendLoadOutcome.failure(error.localizedDescription)
+            }
+        }
         let task = Task { [weak self] in
-            let outcome = await Task.detached(priority: .userInitiated) {
-                do {
-                    return BackendLoadOutcome.success(try await loadBackendSnapshot())
-                } catch {
-                    return BackendLoadOutcome.failure(error.localizedDescription)
-                }
-            }.value
+            let outcome = await load.value
 
             guard !Task.isCancelled,
                   let self,
@@ -2829,12 +2815,13 @@ final class AppModel: ObservableObject {
         captureDeviceRefreshTask?.cancel()
         captureOptions.send(.deviceRefreshStarted)
         let provider = captureDeviceProvider
+        // Discovery can overlap SwiftUI's first layout. Waiting for a main
+        // actor task to launch the worker serializes these two startup costs.
+        let discovery = Task.detached(priority: .userInitiated) {
+            (provider.devices(for: .audio), provider.devices(for: .video))
+        }
         let task = Task { [weak self] in
-            let devices = await Task.detached(priority: .userInitiated) {
-                let microphones = provider.devices(for: .audio)
-                let cameras = provider.devices(for: .video)
-                return (microphones, cameras)
-            }.value
+            let devices = await discovery.value
             guard !Task.isCancelled,
                   let self,
                   generation == self.captureDeviceRefreshGeneration else {

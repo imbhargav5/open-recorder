@@ -243,11 +243,8 @@ fn handle_method(method: &str, params: Value) -> Result<Value, String> {
     let paths = InternalPaths::new()?;
 
     match method {
-        "health" => Ok(json!({
-            "service": "open-recorder-service",
-            "version": env!("CARGO_PKG_VERSION"),
-            "platform": "macos"
-        })),
+        "health" => Ok(health()),
+        "backendSnapshot" => backend_snapshot(&paths),
         "paths" => {
             paths.ensure()?;
             Ok(serde_json::to_value(paths.public()).map_err(|err| err.to_string())?)
@@ -362,15 +359,7 @@ fn handle_method(method: &str, params: Value) -> Result<Value, String> {
         }
         "listProjects" => {
             paths.ensure()?;
-            let projects = read_index_recovering_orphans(&paths)?
-                .into_iter()
-                .map(|mut item| {
-                    item.availability = project_availability(&item);
-                    item.missing = item.availability != ProjectAvailability::Available;
-                    item
-                })
-                .collect::<Vec<_>>();
-            Ok(serde_json::to_value(projects).map_err(|err| err.to_string())?)
+            serde_json::to_value(list_projects(&paths)?).map_err(|err| err.to_string())
         }
         "loadProject" => {
             let path = string_param(&params, "path")
@@ -415,6 +404,33 @@ fn handle_method(method: &str, params: Value) -> Result<Value, String> {
         }
         _ => Err(format!("unknown method: {method}")),
     }
+}
+
+fn health() -> Value {
+    json!({
+        "service": "open-recorder-service",
+        "version": env!("CARGO_PKG_VERSION"),
+        "platform": "macos"
+    })
+}
+
+fn list_projects(paths: &InternalPaths) -> Result<Vec<ProjectSummary>, String> {
+    let mut projects = read_index_recovering_orphans(paths)?;
+    for item in &mut projects {
+        item.availability = project_availability(item);
+        item.missing = item.availability != ProjectAvailability::Available;
+    }
+    Ok(projects)
+}
+
+// Startup needs all three values. Use one process and one index initialization.
+fn backend_snapshot(paths: &InternalPaths) -> Result<Value, String> {
+    paths.ensure()?;
+    Ok(json!({
+        "health": health(),
+        "paths": paths.public(),
+        "projects": list_projects(paths)?
+    }))
 }
 
 impl InternalPaths {
@@ -1137,10 +1153,22 @@ mod tests {
         let home = PathBuf::from("/test/home");
         let production = InternalPaths::for_home(home.clone(), None).unwrap();
         let nightly = InternalPaths::for_home(home.clone(), Some("nightly")).unwrap();
-        assert_eq!(production.support_dir, home.join("Library/Application Support/Open Recorder"));
-        assert_eq!(nightly.support_dir, home.join("Library/Application Support/OpenRecorderNightly"));
-        assert_eq!(nightly.recordings_dir, home.join("Movies/OpenRecorderNightly"));
-        assert_eq!(nightly.screenshots_dir, home.join("Pictures/OpenRecorderNightly"));
+        assert_eq!(
+            production.support_dir,
+            home.join("Library/Application Support/Open Recorder")
+        );
+        assert_eq!(
+            nightly.support_dir,
+            home.join("Library/Application Support/OpenRecorderNightly")
+        );
+        assert_eq!(
+            nightly.recordings_dir,
+            home.join("Movies/OpenRecorderNightly")
+        );
+        assert_eq!(
+            nightly.screenshots_dir,
+            home.join("Pictures/OpenRecorderNightly")
+        );
         assert_ne!(nightly.project_index, production.project_index);
         assert_ne!(nightly.projects_dir, production.projects_dir);
         assert!(InternalPaths::for_home(home, Some("unknown")).is_err());
@@ -2080,6 +2108,17 @@ mod tests {
         assert_eq!(updated.recording_path, None);
         assert_eq!(saved.screenshot_path, Some(screenshot_path));
         assert_eq!(saved.editor_state["screenshot"]["padding"], 96);
+    }
+
+    #[test]
+    fn backend_snapshot_initializes_and_returns_the_same_service_data() {
+        let paths = test_paths("backend-snapshot");
+        let snapshot = backend_snapshot(&paths).unwrap();
+        assert_eq!(snapshot["health"], health());
+        assert_eq!(snapshot["paths"], json!(paths.public()));
+        assert_eq!(snapshot["projects"], json!(list_projects(&paths).unwrap()));
+        assert!(paths.project_index.exists());
+        fs::remove_dir_all(paths.support_dir.parent().unwrap()).unwrap();
     }
 
     fn test_paths(name: &str) -> InternalPaths {
