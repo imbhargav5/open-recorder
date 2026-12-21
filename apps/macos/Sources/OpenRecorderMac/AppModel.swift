@@ -270,7 +270,7 @@ final class AppModel: ObservableObject {
     private let areaSelectionPresenter: AreaSelectionPresenting
     private let screenshotCapture: @MainActor (CaptureSource, URL) throws -> Void
     private let startRecordingCapture: @MainActor (CaptureSource, URL, RecordingCaptureOptions) async throws -> Date
-    private let stopRecordingCapture: @MainActor () async throws -> URL
+    private let stopRecordingCapture: @MainActor () async throws -> SavedRecording
     private let rememberScreenshot: @Sendable (URL) throws -> Void
     private let trashProjectFile: @MainActor (URL) throws -> Void
     private let forgetProject: @Sendable (String) throws -> Void
@@ -348,8 +348,9 @@ final class AppModel: ObservableObject {
         self.startRecordingCapture = startRecordingCapture ?? { source, outputURL, options in
             try await capture.startRecording(source: source, outputURL: outputURL, options: options)
         }
-        self.stopRecordingCapture = stopRecording ?? {
-            try await capture.stopRecording()
+        self.stopRecordingCapture = {
+            if let stopRecording { return SavedRecording(url: try await stopRecording()) }
+            return try await capture.stopRecording()
         }
         self.prepareCameraPermission = prepareCameraPermission
         self.prepareFacecamRecording = prepareFacecamRecording
@@ -1849,10 +1850,11 @@ final class AppModel: ObservableObject {
             CaptureAudioFeedback.shared.stopMonitoring()
             let telemetry = cursorTelemetryRecorder.stop()
             async let stoppedCamera = stopFacecam()
-            let outputURL = try await stopRecordingCapture()
+            let saved = try await stopRecordingCapture()
+            let outputURL = saved.url
             let captureStopped = ProcessInfo.processInfo.systemUptime
             async let savedTelemetry = telemetry?.save(to: CursorTelemetryRecorder.telemetryURL(for: outputURL))
-            var warnings: [String] = []
+            var warnings = saved.warnings
             var facecamURL: URL?
             do {
                 facecamURL = try await stoppedCamera

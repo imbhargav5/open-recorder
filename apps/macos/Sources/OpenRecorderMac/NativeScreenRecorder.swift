@@ -46,6 +46,7 @@ final class NativeScreenRecorder: NSObject {
     private var fallbackVideoTrack: ScreenCaptureVideoTrack?
     private var fallbackVideoURL: URL?
     private var needsSystemAudio = false
+    private var needsMicrophone = false
     private var audioTracks: [ScreenCaptureAudioTrack] = []
     private var captureURL: URL?
     private var mediaStartedAt: Date?
@@ -87,19 +88,28 @@ final class NativeScreenRecorder: NSObject {
         self.fallbackVideoURL = fallbackURL
         try stream.addRecordingOutput(recordingOutput)
 
-        // SCRecordingOutput combines audio internally. Preserve each SCK source
-        // independently using its native format, then replace that combined audio.
-        if options.includeMicrophone {
-            let directory = outputURL.deletingLastPathComponent().appendingPathComponent("Audio Sources")
-            for type in options.includeSystemAudio ? [SCStreamOutputType.microphone, .audio] : [.microphone] {
-                let track = try ScreenCaptureAudioTrack(directory: directory,
-                    name: outputURL.deletingPathExtension().lastPathComponent.trimmingCharacters(in: CharacterSet(charactersIn: ".")) + (type == .microphone ? "-microphone" : "-system"), outputType: type)
+        // Keep the requested system stream alive even when the microphone is off.
+        // SCRecordingOutput can finalize early while SCK is still sending audio.
+        let directory = outputURL.deletingLastPathComponent().appendingPathComponent("Audio Sources")
+        let name = outputURL.deletingPathExtension().lastPathComponent.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        for type in Self.audioOutputs(for: options) {
+            let recoveryOnly = !options.includeMicrophone
+            do {
+                let track = try ScreenCaptureAudioTrack(
+                    directory: directory, name: name + (type == .microphone ? "-microphone" : "-system"),
+                    outputType: type, recoveryOnly: recoveryOnly
+                )
                 try stream.addStreamOutput(track, type: type, sampleHandlerQueue: track.sampleQueue)
                 audioTracks.append(track)
+            } catch {
+                // The optional backup must not prevent normal system-only capture.
+                guard recoveryOnly else { throw error }
+                NSLog("System audio recovery unavailable: %@", error.localizedDescription)
             }
         }
         captureURL = outputURL
         needsSystemAudio = options.includeSystemAudio
+        needsMicrophone = options.includeMicrophone
 
         self.stream = stream
         self.recordingOutput = recordingOutput
@@ -111,14 +121,17 @@ final class NativeScreenRecorder: NSObject {
             try await recordingDelegate.waitForStart()
             let startedAt = try await fallbackVideoTrack.waitForFirstFrame()
             mediaStartedAt = startedAt
-            for track in audioTracks { try await track.waitForFirstSamples() }
+            for track in audioTracks where !track.recoveryOnly { try await track.waitForFirstSamples() }
             try Task.checkCancellation()
             return startedAt
         } catch {
             try? await stopCapture(stream)
             try? await fallbackVideoTrack.finish()
             try? FileManager.default.removeItem(at: fallbackURL)
-            for track in audioTracks { await track.finish() }
+            for track in audioTracks {
+                await track.finish()
+                if track.recoveryOnly { try? FileManager.default.removeItem(at: track.audioURL) }
+            }
             clearSession()
             throw error
         }
@@ -134,6 +147,14 @@ final class NativeScreenRecorder: NSObject {
         captureURL = nil
         mediaStartedAt = nil
         needsSystemAudio = false
+        needsMicrophone = false
+    }
+
+    static func audioOutputs(for options: RecordingCaptureOptions) -> [SCStreamOutputType] {
+        var outputs: [SCStreamOutputType] = []
+        if options.includeMicrophone { outputs.append(.microphone) }
+        if options.includeSystemAudio { outputs.append(.audio) }
+        return outputs
     }
 
     static func makeStreamConfiguration(
@@ -179,9 +200,9 @@ final class NativeScreenRecorder: NSObject {
         return clamped.isMultiple(of: 2) ? clamped : clamped + 1
     }
 
-    func stop() async throws {
+    func stop() async throws -> [String] {
         guard let stream, let recordingDelegate, let fallbackVideoTrack,
-              let captureURL, let fallbackVideoURL, let mediaStartedAt else { return }
+              let captureURL, let fallbackVideoURL, let mediaStartedAt else { throw NativeScreenRecorderError.noVideo }
         defer { clearSession() }
 
         var stopError: Error?
@@ -200,52 +221,27 @@ final class NativeScreenRecorder: NSObject {
         await withTaskGroup(of: Void.self) { group in
             for track in audioTracks { group.addTask { await track.finish() } }
         }
-        if let stopError { throw stopError }
-        try await recordingDelegate.waitForFinish()
+        if stopError == nil {
+            do { try await recordingDelegate.waitForFinish() }
+            catch { stopError = error }
+        }
 
         let backupReady = (try? await backup) != nil
         var sources: [ScreenCaptureAudioTrack.Result] = []
-        for track in audioTracks { sources.append(try await track.result()) }
-        try await Self.finalizeVideo(
+        for track in audioTracks {
+            if let source = try? await track.result() { sources.append(source) }
+        }
+        let warnings = try await Self.finalizeVideo(
             at: captureURL, backup: backupReady ? fallbackVideoURL : nil,
-            sources: sources, needsSystemAudio: needsSystemAudio, startedAt: mediaStartedAt
+            sources: sources, needsSystemAudio: needsSystemAudio, startedAt: mediaStartedAt,
+            needsMicrophone: needsMicrophone, interrupted: stopError != nil
         )
-        try? FileManager.default.removeItem(at: fallbackVideoURL)
-    }
-
-    /// Audio can outlast a prematurely finalized video track, so comparing
-    /// container durations can miss a truncated recording.
-    private static func videoDuration(_ url: URL) async -> Double? {
-        let asset = AVURLAsset(url: url)
-        guard let track = try? await asset.loadTracks(withMediaType: .video).first,
-              let duration = try? await track.load(.timeRange).duration.seconds,
-              duration.isFinite, duration > 0 else { return nil }
-        return duration
-    }
-
-    static func finalizeVideo(
-        at url: URL, backup: URL?, sources: [ScreenCaptureAudioTrack.Result],
-        needsSystemAudio: Bool, startedAt: Date
-    ) async throws {
-        let nativeDuration = await videoDuration(url)
-        if let backup, let backupDuration = await videoDuration(backup),
-           nativeDuration.map({ backupDuration > $0 + 0.5 }) ?? true {
-            // System-only audio lives in the native MP4. Mix before replacing
-            // it so recovery never silently discards the only audio track.
-            var audio = sources
-            if audio.isEmpty, needsSystemAudio {
-                audio = [.init(url: url, startedAt: startedAt)]
-            }
-            if !audio.isEmpty {
-                try await ScreenCaptureAudioMuxer.replaceAudio(in: backup, sources: audio, videoStartedAt: startedAt)
-            }
-            try CaptureController.commitRecording(from: backup, to: url)
-        } else {
-            guard nativeDuration != nil else { throw NativeScreenRecorderError.noVideo }
-            if !sources.isEmpty {
-                try await ScreenCaptureAudioMuxer.replaceAudio(in: url, sources: sources, videoStartedAt: startedAt)
+        if warnings.isEmpty {
+            for track in audioTracks where track.recoveryOnly {
+                try? FileManager.default.removeItem(at: track.audioURL)
             }
         }
+        return warnings
     }
 
     static func areaDisplayID(for area: CaptureArea, sourceDisplayID: UInt32?,

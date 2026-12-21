@@ -271,6 +271,11 @@ enum WindowSourceFilter {
 
 }
 
+struct SavedRecording: Sendable {
+    let url: URL
+    var warnings: [String] = []
+}
+
 @MainActor
 final class CaptureController: ObservableObject {
     @Published private(set) var sources: [CaptureSource] = []
@@ -362,7 +367,7 @@ final class CaptureController: ObservableObject {
         }
     }
 
-    func stopRecording() async throws -> URL {
+    func stopRecording() async throws -> SavedRecording {
         guard let nativeRecorder, let stagedURL = activeStagedRecordingURL, let outputURL = activeRecordingURL else {
             throw CaptureControllerError.noActiveRecording
         }
@@ -373,9 +378,9 @@ final class CaptureController: ObservableObject {
             activeStagedRecordingURL = nil
             isRecording = false
         }
-        try await nativeRecorder.stop()
+        let warnings = try await nativeRecorder.stop()
         try Self.commitRecording(from: stagedURL, to: outputURL)
-        return outputURL
+        return SavedRecording(url: outputURL, warnings: warnings)
     }
 
     func takeScreenshot(source: CaptureSource, outputURL: URL) throws {

@@ -10,6 +10,7 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
     let audioURL: URL
     let reportURL: URL
     let outputType: SCStreamOutputType
+    let recoveryOnly: Bool
     private let firstSamples = CaptureSignal<Void>()
     private var firstDate: Date?
     private var writer: AVAssetWriter?
@@ -34,11 +35,12 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
     private var finalizing = false
     private var finishWaiters: [CheckedContinuation<Void, Never>] = []
 
-    init(directory: URL, name: String, outputType: SCStreamOutputType) throws {
+    init(directory: URL, name: String, outputType: SCStreamOutputType, recoveryOnly: Bool = false) throws {
         self.outputType = outputType
+        self.recoveryOnly = recoveryOnly
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let base = directory.appendingPathComponent(name + "-" + UUID().uuidString)
-        audioURL = base.appendingPathExtension("mov")
+        audioURL = base.appendingPathExtension(recoveryOnly ? "m4a" : "mov")
         reportURL = base.appendingPathExtension("json")
         super.init()
     }
@@ -60,22 +62,31 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
         do {
             if writer == nil {
                 format = asbd
-                let writer = try AVAssetWriter(outputURL: audioURL, fileType: .mov)
+                let writer = try AVAssetWriter(outputURL: audioURL, fileType: recoveryOnly ? .m4a : .mov)
                 // Scarlett sends signed 24-bit samples in 32-bit aligned slots.
                 // Pass those samples through untouched: AVAssetWriter's PCM
                 // float converter truncates their frames and corrupts values.
                 let aligned24In32 = asbd.mBitsPerChannel == 24 &&
                     asbd.mBytesPerFrame == asbd.mChannelsPerFrame * 4 &&
                     asbd.mFormatFlags & kAudioFormatFlagIsPacked == 0
-                let outputSettings: [String: Any]? = aligned24In32 ? nil : [
-                    AVFormatIDKey: kAudioFormatLinearPCM,
-                    AVSampleRateKey: asbd.mSampleRate,
-                    AVNumberOfChannelsKey: Int(asbd.mChannelsPerFrame),
-                    AVLinearPCMBitDepthKey: 32,
-                    AVLinearPCMIsFloatKey: true,
-                    AVLinearPCMIsBigEndianKey: false,
-                    AVLinearPCMIsNonInterleaved: false
-                ]
+                let outputSettings: [String: Any]?
+                if recoveryOnly {
+                    // System-only recovery is temporary. Avoid writing a second
+                    // uncompressed 48 kHz stereo track for the entire session.
+                    outputSettings = [
+                        AVFormatIDKey: kAudioFormatMPEG4AAC, AVEncoderBitRateKey: 192_000,
+                        AVSampleRateKey: asbd.mSampleRate, AVNumberOfChannelsKey: Int(asbd.mChannelsPerFrame)
+                    ]
+                } else if aligned24In32 {
+                    outputSettings = nil
+                } else {
+                    outputSettings = [
+                        AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: asbd.mSampleRate,
+                        AVNumberOfChannelsKey: Int(asbd.mChannelsPerFrame), AVLinearPCMBitDepthKey: 32,
+                        AVLinearPCMIsFloatKey: true, AVLinearPCMIsBigEndianKey: false,
+                        AVLinearPCMIsNonInterleaved: false
+                    ]
+                }
                 let input = AVAssetWriterInput(mediaType: .audio, outputSettings: outputSettings,
                                                sourceFormatHint: description)
                 input.expectsMediaDataInRealTime = true
@@ -175,7 +186,7 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
 
     private func completeFinish() {
         guard !finishWaiters.isEmpty else { return }
-        writeReport()
+        if !recoveryOnly { writeReport() }
         let waiters = finishWaiters
         finishWaiters.removeAll()
         for waiter in waiters { waiter.resume() }
@@ -184,6 +195,7 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
     struct Result: Sendable {
         let url: URL
         let startedAt: Date
+        var outputType: SCStreamOutputType = .audio
     }
 
     func waitForFirstSamples() async throws {
@@ -202,7 +214,8 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
                     continuation.resume(throwing: NSError(domain: "OpenRecorderAudio", code: 2,
                         userInfo: [NSLocalizedDescriptionKey: "ScreenCaptureKit did not deliver audio samples. The video and any audio sources have been preserved."]))
                 } else {
-                    continuation.resume(returning: Result(url: self.audioURL, startedAt: self.firstDate!))
+                    continuation.resume(returning: Result(url: self.audioURL, startedAt: self.firstDate!,
+                                                         outputType: self.outputType))
                 }
             }
         }

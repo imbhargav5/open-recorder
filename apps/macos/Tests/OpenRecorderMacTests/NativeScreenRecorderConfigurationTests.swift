@@ -6,6 +6,21 @@ import XCTest
 
 @MainActor
 final class NativeScreenRecorderConfigurationTests: XCTestCase {
+    func testRecoveryOnlySubscribesToRequestedAudioSources() {
+        for microphone in [false, true] {
+            for system in [false, true] {
+                let options = RecordingCaptureOptions(
+                    includeMicrophone: microphone, microphoneDeviceID: nil, includeSystemAudio: system,
+                    includeCamera: false, cameraDeviceID: nil, showCursor: true, showClicks: false
+                )
+                let outputs = NativeScreenRecorder.audioOutputs(for: options)
+                XCTAssertEqual(outputs.contains(.microphone), microphone)
+                XCTAssertEqual(outputs.contains(.audio), system)
+                XCTAssertEqual(outputs.count, (microphone ? 1 : 0) + (system ? 1 : 0))
+            }
+        }
+    }
+
     func testStreamConfigurationRoundsOddVideoDimensionsUpToEvenValues() {
         let configuration = NativeScreenRecorder.makeStreamConfiguration(
             width: 873,

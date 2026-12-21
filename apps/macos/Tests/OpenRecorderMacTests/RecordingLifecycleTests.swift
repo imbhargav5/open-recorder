@@ -145,8 +145,14 @@ final class RecordingLifecycleTests: XCTestCase {
         let exporter = try XCTUnwrap(AVAssetExportSession(asset: silentVideo, presetName: AVAssetExportPresetPassthrough))
         try await exporter.export(to: backup, as: .mp4)
 
-        try await NativeScreenRecorder.finalizeVideo(at: url, backup: backup, sources: [],
-                                                     needsSystemAudio: true, startedAt: Date())
+        let original = try Data(contentsOf: url)
+        let warnings = try await NativeScreenRecorder.finalizeVideo(
+            at: url, backup: backup, sources: [], needsSystemAudio: true, startedAt: Date()
+        )
+        XCTAssertTrue(warnings.contains { $0.contains("Audio ended") })
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        let preserved = try XCTUnwrap(files.first { $0.lastPathComponent.hasPrefix("Original capture ") })
+        XCTAssertEqual(try Data(contentsOf: preserved), original)
         let result = AVURLAsset(url: url)
         let duration = try await result.load(.duration)
         let audio = try await result.loadTracks(withMediaType: .audio)
@@ -157,6 +163,58 @@ final class RecordingLifecycleTests: XCTestCase {
         try Data("invalid".utf8).write(to: backup)
         try await NativeScreenRecorder.finalizeVideo(at: url, backup: backup, sources: [],
                                                      needsSystemAudio: true, startedAt: Date())
+    }
+
+    func testInterruptedOrMissingAudioDeliversVideoAndPreservesOriginal() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        _ = try await AudioSynchronizationTests.makeMovie(in: directory)
+        let video = AVURLAsset(url: directory.appendingPathComponent("video.mov"))
+        for corrupt in [false, true] {
+            let native = directory.appendingPathComponent("native.mp4")
+            if corrupt {
+                try Data("incomplete".utf8).write(to: native)
+            } else {
+                let short = try XCTUnwrap(AVAssetExportSession(asset: video, presetName: AVAssetExportPresetPassthrough))
+                short.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: 1, preferredTimescale: 600))
+                try await short.export(to: native, as: .mp4)
+            }
+            let original = try Data(contentsOf: native)
+            let backup = directory.appendingPathComponent("backup.mp4")
+            let export = try XCTUnwrap(AVAssetExportSession(asset: video, presetName: AVAssetExportPresetPassthrough))
+            try await export.export(to: backup, as: .mp4)
+            let warnings = try await NativeScreenRecorder.finalizeVideo(
+                at: native, backup: backup, sources: [], needsSystemAudio: true, startedAt: Date(), interrupted: corrupt
+            )
+            XCTAssertTrue(warnings.contains { $0.contains("System audio could not be recovered") })
+            XCTAssertEqual(warnings.contains { $0.contains("interrupted") }, corrupt)
+            let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            let saved = files.filter { $0.lastPathComponent.hasPrefix("Original capture ") }
+            XCTAssertTrue(try saved.contains { try Data(contentsOf: $0) == original })
+            let result = AVURLAsset(url: native)
+            let duration = try await result.load(.duration)
+            XCTAssertEqual(duration.seconds, 2, accuracy: 0.04)
+            try FileManager.default.removeItem(at: native)
+        }
+    }
+
+    func testFailedRecoveryDoesNotReplaceEitherInput() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let primary = directory.appendingPathComponent("primary.mp4")
+        let backup = directory.appendingPathComponent("backup.mp4")
+        try Data("primary".utf8).write(to: primary)
+        try Data("backup".utf8).write(to: backup)
+        do {
+            try await NativeScreenRecorder.finalizeVideo(
+                at: primary, backup: backup, sources: [], needsSystemAudio: true, startedAt: Date(), interrupted: true
+            )
+            XCTFail("An unreadable pair must not be committed")
+        } catch NativeScreenRecorderError.noVideo {}
+        XCTAssertEqual(try Data(contentsOf: primary), Data("primary".utf8))
+        XCTAssertEqual(try Data(contentsOf: backup), Data("backup".utf8))
     }
 
     func testVideoTrackUsesFirstFrameClockAndFinishesOnSampleQueue() async throws {
