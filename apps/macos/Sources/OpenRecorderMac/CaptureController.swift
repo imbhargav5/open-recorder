@@ -279,10 +279,11 @@ final class CaptureController: ObservableObject {
     @Published private(set) var activeRecordingURL: URL?
 
     private let screenRecordingPermission: ScreenRecordingPermission
-    private var recordingProcess: Process?
+    private var isStarting = false
     private var nativeRecorder: NativeScreenRecorder?
     private var activeStagedRecordingURL: URL?
     private var sourceReloadGeneration = 0
+    @Published private(set) var previews: SourcePreviews?
 
     init(screenRecordingPermission: ScreenRecordingPermission = ScreenRecordingPermission()) {
         self.screenRecordingPermission = screenRecordingPermission
@@ -311,27 +312,28 @@ final class CaptureController: ObservableObject {
         sourceReloadGeneration += 1
         let generation = sourceReloadGeneration
         sourceCatalogState = .loading
+        previews = nil
 
         guard canLoadPreviewSources(requestScreenRecordingPermission: requestScreenRecordingPermission) else {
             var nextSources = legacyDisplaySources()
             nextSources.append(contentsOf: legacyWindowSources())
-            guard generation == sourceReloadGeneration else { return }
             sources = nextSources
             sourceCatalogState = .permissionRequired
             return
         }
 
         do {
-            let content = try await shareableContent()
-            var nextSources = await displaySources(from: content)
-            nextSources.append(contentsOf: await windowSources(from: content))
+            let content = try await Self.shareableContent(excludingDesktopWindows: true)
             guard generation == sourceReloadGeneration else { return }
-            sources = nextSources
+            // Startup, shortcuts and recording preflight only need metadata. The
+            // picker requests pixels for visible tiles from this same snapshot.
+            sources = displaySources(from: content) + windowSources(from: content)
+            previews = SourcePreviews(content: content)
             sourceCatalogState = .loaded
         } catch {
+            guard generation == sourceReloadGeneration else { return }
             var nextSources = legacyDisplaySources()
             nextSources.append(contentsOf: legacyWindowSources())
-            guard generation == sourceReloadGeneration else { return }
             sources = nextSources
             sourceCatalogState = .failed("Couldn’t refresh capture sources. \(error.localizedDescription)")
         }
@@ -342,109 +344,37 @@ final class CaptureController: ObservableObject {
         outputURL: URL,
         options: RecordingCaptureOptions
     ) async throws -> Date {
-        guard !isRecording else { throw CaptureControllerError.recordingAlreadyRunning }
+        guard !isRecording, !isStarting else { throw CaptureControllerError.recordingAlreadyRunning }
+        isStarting = true
+        defer { isStarting = false }
 
         try FileManager.default.createDirectory(
             at: outputURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
-
-        if source.kind == .display || source.kind == .window || source.kind == .area {
-            try ensureScreenRecordingPermission()
-            do {
-                return try await startNativeRecording(
-                    source: source,
-                    outputURL: outputURL,
-                    options: options
-                )
-            } catch {
-                guard isLikelyScreenRecordingPermissionError(error) else {
-                    throw error
-                }
-
-                try ensureScreenRecordingPermission()
-                return try await startNativeRecording(
-                    source: source,
-                    outputURL: outputURL,
-                    options: options
-                )
-            }
-        }
-
         try ensureScreenRecordingPermission()
-
-        var arguments = ["-x", "-v"]
-        if options.includeMicrophone {
-            arguments.append("-g")
+        do {
+            return try await startNativeRecording(source: source, outputURL: outputURL, options: options)
+        } catch {
+            guard isLikelyScreenRecordingPermissionError(error) else { throw error }
+            try ensureScreenRecordingPermission()
+            return try await startNativeRecording(source: source, outputURL: outputURL, options: options)
         }
-        if options.showClicks {
-            arguments.append("-k")
-        }
-        arguments.append(contentsOf: argumentsForSource(source, interactiveAreaMode: "video"))
-        arguments.append(outputURL.path)
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        process.arguments = arguments
-        let errorPipe = Pipe()
-        process.standardError = errorPipe
-        try process.run()
-
-        try await Task.sleep(nanoseconds: 300_000_000)
-        if !process.isRunning {
-            let message = String(
-                data: errorPipe.fileHandleForReading.readDataToEndOfFile(),
-                encoding: .utf8
-            )?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            throw CaptureControllerError.commandFailed(message ?? "Recording capture failed or was cancelled.")
-        }
-
-        recordingProcess = process
-        activeRecordingURL = outputURL
-        isRecording = true
-        return Date()
     }
 
     func stopRecording() async throws -> URL {
-        guard let outputURL = activeRecordingURL else {
+        guard let nativeRecorder, let stagedURL = activeStagedRecordingURL, let outputURL = activeRecordingURL else {
             throw CaptureControllerError.noActiveRecording
         }
-
-        if let nativeRecorder {
-            defer {
-                self.nativeRecorder = nil
-                activeRecordingURL = nil
-                activeStagedRecordingURL = nil
-                isRecording = false
-            }
-            try await nativeRecorder.stop()
-            self.nativeRecorder = nil
-            try finalizeStagedRecording()
+        // Claim this stop before suspension. Keep isRecording set until the file is committed.
+        self.nativeRecorder = nil
+        defer {
             activeRecordingURL = nil
+            activeStagedRecordingURL = nil
             isRecording = false
-            return outputURL
         }
-
-        guard let process = recordingProcess else {
-            throw CaptureControllerError.noActiveRecording
-        }
-
-        process.interrupt()
-        if process.isRunning {
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.8) {
-                if process.isRunning {
-                    process.terminate()
-                }
-            }
-            process.waitUntilExit()
-        }
-
-        recordingProcess = nil
-        try finalizeStagedRecording()
-        activeRecordingURL = nil
-        isRecording = false
-
+        try await nativeRecorder.stop()
+        try Self.commitRecording(from: stagedURL, to: outputURL)
         return outputURL
     }
 
@@ -457,7 +387,7 @@ final class CaptureController: ObservableObject {
         )
 
         var arguments = ["-x"]
-        arguments.append(contentsOf: argumentsForSource(source, interactiveAreaMode: "selection"))
+        arguments.append(contentsOf: argumentsForSource(source))
         arguments.append(outputURL.path)
 
         let process = Process()
@@ -532,18 +462,13 @@ final class CaptureController: ObservableObject {
             .appendingPathComponent(".\(outputURL.deletingPathExtension().lastPathComponent)-\(UUID().uuidString).partial.mp4")
     }
 
-    private func finalizeStagedRecording() throws {
-        guard let stagedURL = activeStagedRecordingURL,
-              let outputURL = activeRecordingURL else {
-            activeStagedRecordingURL = nil
-            return
+    static func commitRecording(from stagedURL: URL, to outputURL: URL) throws {
+        let files = FileManager.default
+        if files.fileExists(atPath: outputURL.path) {
+            _ = try files.replaceItemAt(outputURL, withItemAt: stagedURL)
+        } else {
+            try files.moveItem(at: stagedURL, to: outputURL)
         }
-
-        if FileManager.default.fileExists(atPath: outputURL.path) {
-            try FileManager.default.removeItem(at: outputURL)
-        }
-        try FileManager.default.moveItem(at: stagedURL, to: outputURL)
-        activeStagedRecordingURL = nil
     }
 
     private func isLikelyScreenRecordingPermissionError(_ error: Error) -> Bool {
@@ -581,7 +506,7 @@ final class CaptureController: ObservableObject {
         return searchableText.contains("screencapturekit") && !CGPreflightScreenCaptureAccess()
     }
 
-    private func argumentsForSource(_ source: CaptureSource, interactiveAreaMode: String) -> [String] {
+    private func argumentsForSource(_ source: CaptureSource) -> [String] {
         switch source.kind {
         case .display:
             if let displayID = source.displayID,
@@ -596,19 +521,16 @@ final class CaptureController: ObservableObject {
                 let screencaptureArea = ScreencaptureRegionMapper.screencaptureArea(from: area)
                 return ["-R\(screencaptureArea.x),\(screencaptureArea.y),\(screencaptureArea.width),\(screencaptureArea.height)"]
             }
-            if interactiveAreaMode == "video" {
-                return ["-Jvideo"]
-            }
             return ["-i", "-s"]
         }
     }
 
-    private func shareableContent() async throws -> SCShareableContent {
+    static func shareableContent(excludingDesktopWindows: Bool) async throws -> SCShareableContent {
         let request = ShareableContentRequest()
         return try await withCheckedThrowingContinuation { continuation in
             request.install(continuation)
             SCShareableContent.getExcludingDesktopWindows(
-                true,
+                excludingDesktopWindows,
                 onScreenWindowsOnly: true
             ) { content, error in
                 if let error {
@@ -625,7 +547,7 @@ final class CaptureController: ObservableObject {
         }
     }
 
-    private func displaySources(from content: SCShareableContent) async -> [CaptureSource] {
+    private func displaySources(from content: SCShareableContent) -> [CaptureSource] {
         let screensByID = Dictionary(uniqueKeysWithValues: NSScreen.screens.compactMap { screen -> (UInt32, NSScreen)? in
             guard let displayID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value else {
                 return nil
@@ -646,13 +568,13 @@ final class CaptureController: ObservableObject {
                 displayID: display.displayID,
                 windowID: nil,
                 area: nil,
-                thumbnailData: await thumbnailDataForDisplay(display)
+                thumbnailData: nil
             ))
         }
         return displaySources
     }
 
-    private func windowSources(from content: SCShareableContent) async -> [CaptureSource] {
+    private func windowSources(from content: SCShareableContent) -> [CaptureSource] {
         let currentProcessName = ProcessInfo.processInfo.processName
         let currentApplicationName = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String
         let currentBundleIdentifier = Bundle.main.bundleIdentifier
@@ -682,7 +604,7 @@ final class CaptureController: ObservableObject {
                 displayID: nil,
                 windowID: window.windowID,
                 area: nil,
-                thumbnailData: await thumbnailDataForWindow(window),
+                thumbnailData: nil,
                 ownerBundleID: window.owningApplication?.bundleIdentifier,
                 ownerName: window.owningApplication?.applicationName
             ))
@@ -771,86 +693,64 @@ final class CaptureController: ObservableObject {
         let height = (bounds["Height"] as? NSNumber)?.doubleValue ?? 0
         return CGRect(x: x, y: y, width: width, height: height)
     }
+}
 
-    private func thumbnailDataForDisplay(_ display: SCDisplay) async -> Data? {
-        let filter = SCContentFilter(display: display, excludingWindows: [])
-        let size = thumbnailSize(sourceWidth: display.width, sourceHeight: display.height)
-        return await thumbnailData(contentFilter: filter, size: size, ignoreWindowShadow: false)
+/// One cache per refresh. A late completion from an old catalog cannot populate
+/// a new tile, even if macOS reuses the window number.
+@MainActor
+final class SourcePreviews {
+    let id = UUID()
+    private let content: SCShareableContent
+    private let images = NSCache<NSString, CGImage>()
+
+    init(content: SCShareableContent) {
+        self.content = content
+        images.totalCostLimit = 16 * 1024 * 1024
     }
 
-    private func thumbnailDataForWindow(_ window: SCWindow) async -> Data? {
-        let filter = SCContentFilter(desktopIndependentWindow: window)
-        let size = thumbnailSize(
-            sourceWidth: max(Int(window.frame.width), 1),
-            sourceHeight: max(Int(window.frame.height), 1)
-        )
-        return await thumbnailData(contentFilter: filter, size: size, ignoreWindowShadow: true)
-    }
+    func image(for source: CaptureSource) async -> CGImage? {
+        let key = source.id as NSString
+        if let cached = images.object(forKey: key) { return cached }
+        guard !Task.isCancelled else { return nil }
 
-    private func thumbnailData(contentFilter: SCContentFilter, size: CGSize, ignoreWindowShadow: Bool) async -> Data? {
+        let filter: SCContentFilter
+        let size: CGSize
+        switch source.kind {
+        case .display:
+            guard let display = content.displays.first(where: { $0.displayID == source.displayID }) else { return nil }
+            filter = SCContentFilter(display: display, excludingWindows: [])
+            size = CGSize(width: display.width, height: display.height)
+        case .window:
+            guard let window = content.windows.first(where: { $0.windowID == source.windowID }),
+                  window.owningApplication?.bundleIdentifier == source.ownerBundleID else { return nil }
+            filter = SCContentFilter(desktopIndependentWindow: window)
+            size = window.frame.size
+        case .area:
+            return nil
+        }
+
         let configuration = SCStreamConfiguration()
-        configuration.width = max(Int(size.width), 1)
-        configuration.height = max(Int(size.height), 1)
+        let target = Self.thumbnailSize(for: size, isWindow: source.kind == .window)
+        configuration.width = Int(target.width)
+        configuration.height = Int(target.height)
         configuration.scalesToFit = true
         configuration.preservesAspectRatio = true
-        // Keep thumbnail captures cursor-free so the source picker shows the raw frame;
-        // cursor overlays are applied later in playback and export.
         configuration.showsCursor = false
         configuration.shouldBeOpaque = true
-        configuration.ignoreShadowsSingleWindow = ignoreWindowShadow
-        configuration.ignoreShadowsDisplay = ignoreWindowShadow
+        configuration.ignoreShadowsSingleWindow = source.kind == .window
+        configuration.ignoreShadowsDisplay = source.kind == .window
         configuration.backgroundColor = NSColor(red: 0.13, green: 0.13, blue: 0.15, alpha: 1).cgColor
 
-        let image: CGImage
-        do {
-            image = try await captureImage(contentFilter: contentFilter, configuration: configuration)
-        } catch {
-            return nil
-        }
-
-        return thumbnailData(from: image, maxSize: CGSize(width: 1280, height: 720))
+        guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration),
+              !Task.isCancelled else { return nil }
+        images.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
+        return image
     }
 
-    private func captureImage(contentFilter: SCContentFilter, configuration: SCStreamConfiguration) async throws -> CGImage {
-        try await withCheckedThrowingContinuation { continuation in
-            SCScreenshotManager.captureImage(contentFilter: contentFilter, configuration: configuration) { image, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else if let image {
-                    continuation.resume(returning: image)
-                } else {
-                    continuation.resume(throwing: CaptureControllerError.unsupportedSource)
-                }
-            }
-        }
-    }
-
-    private func thumbnailSize(sourceWidth: Int, sourceHeight: Int) -> CGSize {
-        let maxSize = CGSize(width: 1280, height: 720)
-        let width = max(CGFloat(sourceWidth), 1)
-        let height = max(CGFloat(sourceHeight), 1)
-        let scale = min(maxSize.width / width, maxSize.height / height, 1)
-        return CGSize(width: max(1, width * scale), height: max(1, height * scale))
-    }
-
-    private func thumbnailData(from image: CGImage, maxSize: CGSize) -> Data? {
-        let sourceSize = CGSize(width: image.width, height: image.height)
-        let scale = min(maxSize.width / sourceSize.width, maxSize.height / sourceSize.height, 1)
-        let targetSize = CGSize(width: max(1, sourceSize.width * scale), height: max(1, sourceSize.height * scale))
-        let thumbnail = NSImage(size: targetSize)
-        thumbnail.lockFocus()
-        NSImage(cgImage: image, size: sourceSize).draw(
-            in: CGRect(origin: .zero, size: targetSize),
-            from: CGRect(origin: .zero, size: sourceSize),
-            operation: .copy,
-            fraction: 1
-        )
-        thumbnail.unlockFocus()
-
-        guard let tiff = thumbnail.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiff) else {
-            return nil
-        }
-        return bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.88])
+    static func thumbnailSize(for size: CGSize, isWindow: Bool) -> CGSize {
+        // The picker shows windows in three columns and a single display at up to 520 pt.
+        let bounds = isWindow ? CGSize(width: 560, height: 350) : CGSize(width: 1040, height: 585)
+        let scale = min(bounds.width / max(size.width, 1), bounds.height / max(size.height, 1), 1)
+        return CGSize(width: max(1, floor(size.width * scale)), height: max(1, floor(size.height * scale)))
     }
 }

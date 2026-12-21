@@ -1654,6 +1654,7 @@ final class AppModel: ObservableObject {
     }
 
     private func runRecordingStartFlow(source selectedSource: CaptureSource, outputURL: URL) async {
+        var reachedCapture = false
         do {
             var options = pendingRecordingOptions ?? currentCaptureOptions
             pendingRecordingOptions = nil
@@ -1673,6 +1674,7 @@ final class AppModel: ObservableObject {
                 do {
                     try await prepareFacecam(cameraDeviceID: options.cameraDeviceID)
                 } catch {
+                    try Task.checkCancellation()
                     facecamLog.error("prepareFacecam threw: \(error.localizedDescription, privacy: .public)")
                     captureOptions.send(.cameraDisabledForCaptureFailure)
                     // .cameraDisabledForCaptureFailure only flips the includeCamera flag —
@@ -1687,6 +1689,7 @@ final class AppModel: ObservableObject {
                 }
             }
 
+            try Task.checkCancellation()
             // The floating camera preview is useful while setting up a capture,
             // but it must be gone before the display stream starts. Some capture
             // paths cannot exclude an app-owned floating window, which would put
@@ -1705,6 +1708,7 @@ final class AppModel: ObservableObject {
                 requestWindow(.closeCameraBubble)
             }
 
+            reachedCapture = true
             dispatch(.recordingStarting(selectedSource))
 
             activeFacecamURL = nil
@@ -1720,6 +1724,7 @@ final class AppModel: ObservableObject {
                     activeFacecamURL = url
                     facecamLog.notice("startFacecam succeeded, url=\(url.lastPathComponent, privacy: .public)")
                 } catch {
+                    try Task.checkCancellation()
                     facecamLog.error("startFacecam threw: \(error.localizedDescription, privacy: .public)")
                     captureOptions.send(.cameraDisabledForCaptureFailure)
                     cancelFacecam()
@@ -1733,6 +1738,7 @@ final class AppModel: ObservableObject {
                 }
             }
 
+            try Task.checkCancellation()
             cursorTelemetryRecorder.start(for: selectedSource)
             // Start audio feedback (click/keyboard sounds) if user has enabled them.
             let audioFeedback = CaptureAudioFeedback.shared
@@ -1767,24 +1773,24 @@ final class AppModel: ObservableObject {
             if shouldStopAfterStart {
                 stopRecording()
             }
-        } catch is CancellationError {
-            countdownOverlayController.dismiss()
-            if recordingPhase == .countingDown {
-                restoreRecordingSetup(source: selectedSource, message: "Recording canceled.")
-            }
         } catch {
+            // A canceled countdown may already have been superseded by another
+            // setup. Do not let its late completion tear down the new capture.
+            if Task.isCancelled && !reachedCapture { return }
+            CaptureAudioFeedback.shared.stopMonitoring()
+            cursorTelemetryRecorder.stop()
             cancelFacecam()
             if let partialURL = activeFacecamURL {
                 try? FileManager.default.removeItem(at: partialURL)
-            } else {
-                try? FileManager.default.removeItem(at: facecamOutputURL(for: outputURL))
             }
-            _ = cursorTelemetryRecorder.stop(videoURL: nil)
             activeScreenStartedAt = nil
             activeRecordingStartDate = nil
             activeFacecamStartedAt = nil
             activeFacecamURL = nil
-            restoreRecordingSetup(source: selectedSource, message: error.localizedDescription)
+            if !Task.isCancelled {
+                let message = error is CancellationError ? "Recording canceled." : error.localizedDescription
+                restoreRecordingSetup(source: selectedSource, message: message)
+            }
         }
     }
 
@@ -1821,16 +1827,22 @@ final class AppModel: ObservableObject {
         let editorSessionAtStop = appShell.state.lastEditorSession?.id
         do {
             let capturedFacecamSettings = resolveFacecamSettingsForRecording(source: source)
+            // Stop input collection immediately. Finalizing the screen MP4 can
+            // take seconds and must not extend mouse, keyboard or camera capture.
+            CaptureAudioFeedback.shared.stopMonitoring()
+            let telemetry = cursorTelemetryRecorder.stop()
+            async let stoppedCamera = stopFacecam()
             let outputURL = try await stopRecordingCapture()
             let captureStopped = ProcessInfo.processInfo.systemUptime
-            CaptureAudioFeedback.shared.stopMonitoring()
-            var stoppedFacecamURL: URL?
+            async let savedTelemetry = telemetry?.save(to: CursorTelemetryRecorder.telemetryURL(for: outputURL))
+            let facecamURL: URL?
             do {
-                stoppedFacecamURL = try await stopFacecam()
+                facecamURL = try await stoppedCamera ?? activeFacecamURL
             } catch {
+                facecamURL = nil
                 facecamLog.error("stopFacecam threw: \(error.localizedDescription, privacy: .public)")
             }
-            let cursorTelemetryURL = cursorTelemetryRecorder.stop(videoURL: outputURL)
+            let cursorTelemetryURL = await savedTelemetry
             let telemetrySaved = ProcessInfo.processInfo.systemUptime
             if appShell.state.lastEditorSession?.id == editorSessionAtStop {
                 currentVideoURL = outputURL
@@ -1839,14 +1851,12 @@ final class AppModel: ObservableObject {
 
             if FileManager.default.fileExists(atPath: outputURL.path) {
                 let totalDuration = await videoDuration(for: outputURL)
-                let facecamURL = stoppedFacecamURL ?? activeFacecamURL
-                facecamLog.notice("runRecordingStopFlow: stoppedFacecamURL=\(stoppedFacecamURL?.lastPathComponent ?? "nil", privacy: .public) activeFacecamURL=\(self.activeFacecamURL?.lastPathComponent ?? "nil", privacy: .public) resolved=\(facecamURL?.lastPathComponent ?? "nil", privacy: .public)")
                 let cameraClips = (facecamURL != nil)
                     ? buildCameraClipsFromRecordingEvents(duration: totalDuration, fallback: capturedFacecamSettings)
                     : []
                 let timelineEdits = await initialTimelineEdits(
-                    videoURL: outputURL,
-                    cursorTelemetryURL: cursorTelemetryURL,
+                    duration: totalDuration,
+                    telemetry: cursorTelemetryURL == nil ? nil : telemetry,
                     facecamSettings: capturedFacecamSettings,
                     cameraClips: cameraClips
                 )
@@ -1897,14 +1907,7 @@ final class AppModel: ObservableObject {
                 dispatch(.recordingStopped(message: "Recording stopped before a file was written."))
             }
         } catch {
-            teleprompterOverlayController.dismiss()
-            CaptureAudioFeedback.shared.stopMonitoring()
-            _ = cursorTelemetryRecorder.stop(videoURL: nil)
-            if let source {
-                dispatch(.recordingFailed(source, message: error.localizedDescription))
-            } else {
-                dispatch(.recordingFailed(nil, message: error.localizedDescription))
-            }
+            dispatch(.recordingFailed(source, message: error.localizedDescription))
         }
         activeScreenStartedAt = nil
         activeRecordingStartDate = nil
@@ -2576,19 +2579,21 @@ final class AppModel: ObservableObject {
     }
 
     private func initialTimelineEdits(
-        videoURL: URL,
-        cursorTelemetryURL: URL?,
+        duration: Double,
+        telemetry: CursorTelemetryPayload?,
         facecamSettings: FacecamSettings? = nil,
         cameraClips: [TimelineCameraClip] = []
     ) async -> TimelineEditSnapshot {
-        let duration = await videoDuration(for: videoURL)
         var zooms: [TimelineZoomRegion] = []
-        if createZoomsAutomatically, let cursorTelemetryURL {
+        if createZoomsAutomatically, let telemetry {
             let preset = autoZoomAnimationPreset
             let maximumZoom = appShell.settings.state.autoZoomMaximumDepth
-            zooms = await AutoZoomGenerationService.generate(.init(telemetryURL: cursorTelemetryURL,
-                duration: duration, preset: preset, cameraSettings: facecamSettings,
-                maximumZoom: maximumZoom, cameraClips: cameraClips))
+            // The just-saved samples are already in memory. Reopening the sidecar
+            // for a long recording would decode the entire file a second time.
+            zooms = await Task.detached(priority: .userInitiated) {
+                AutoZoomGenerator.generate(from: telemetry, duration: duration, preset: preset,
+                    cameraSettings: facecamSettings, maximumZoom: maximumZoom, cameraClips: cameraClips)
+            }.value
         }
         return TimelineEditSnapshot(
             zoomRegions: zooms,
@@ -3029,10 +3034,14 @@ final class AppModel: ObservableObject {
         let options = currentCaptureOptions
         facecamPrewarmTask?.cancel()
         facecamPrewarmTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            guard await self.prepareCameraPermissionForFacecam() else { return }
+            guard let self, !Task.isCancelled,
+                  await self.prepareCameraPermissionForFacecam(), !Task.isCancelled else { return }
             do {
-                try await self.facecamRecorder.prepare(cameraDeviceID: options.cameraDeviceID)
+                if let prepare = self.prepareFacecamRecording {
+                    try await prepare(options.cameraDeviceID)
+                } else {
+                    try await self.facecamRecorder.prepare(cameraDeviceID: options.cameraDeviceID)
+                }
                 if !Task.isCancelled {
                     self.facecamPrewarmTask = nil
                     self.objectWillChange.send()
@@ -3057,6 +3066,7 @@ final class AppModel: ObservableObject {
             // recording through a session that may never have been fully wired up.
             await prewarmTask.value
         }
+        try Task.checkCancellation()
         if let prepareFacecamRecording {
             try await prepareFacecamRecording(cameraDeviceID)
         } else {

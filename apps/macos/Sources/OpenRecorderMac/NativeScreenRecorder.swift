@@ -11,6 +11,8 @@ enum NativeScreenRecorderError: LocalizedError {
     case selfCaptureUnsupported
     case unsupportedSource
     case recordingOutputUnavailable
+    case noVideo
+    case finishTimedOut
 
     var errorDescription: String? {
         switch self {
@@ -26,6 +28,10 @@ enum NativeScreenRecorderError: LocalizedError {
             return "Open Recorder windows are excluded from recordings."
         case .unsupportedSource:
             return "Selected-area video recording requires a valid area selection."
+        case .noVideo:
+            return "ScreenCaptureKit did not deliver a playable screen recording."
+        case .finishTimedOut:
+            return "ScreenCaptureKit did not finish saving the recording in time."
         case .recordingOutputUnavailable:
             return "ScreenCaptureKit recording output is not available on this macOS version."
         }
@@ -39,7 +45,7 @@ final class NativeScreenRecorder: NSObject {
     private var recordingDelegate: RecordingOutputDelegate?
     private var fallbackVideoTrack: ScreenCaptureVideoTrack?
     private var fallbackVideoURL: URL?
-    private var startClock: ScreenCaptureStartClock?
+    private var needsSystemAudio = false
     private var audioTracks: [ScreenCaptureAudioTrack] = []
     private var captureURL: URL?
     private var mediaStartedAt: Date?
@@ -49,7 +55,8 @@ final class NativeScreenRecorder: NSObject {
         outputURL: URL,
         options: RecordingCaptureOptions
     ) async throws -> Date {
-        let content = try await shareableContent()
+        let content = try await CaptureController.shareableContent(excludingDesktopWindows: false)
+        try Task.checkCancellation()
         let filterAndSize = try makeFilter(for: source, from: content)
 
         let configuration = Self.makeStreamConfiguration(
@@ -92,32 +99,41 @@ final class NativeScreenRecorder: NSObject {
             }
         }
         captureURL = outputURL
-
+        needsSystemAudio = options.includeSystemAudio
 
         self.stream = stream
         self.recordingOutput = recordingOutput
         self.recordingDelegate = recordingDelegate
 
         do {
-            try await startCapture(stream)
-            let notifiedAt = try await recordingDelegate.waitForStart()
-            try await fallbackVideoTrack.waitForFirstFrame()
-            let startedAt = notifiedAt
+            let started = CaptureSignal.begin { stream.startCapture(completionHandler: $0) }
+            try await started.wait(timeout: .seconds(8), failure: NativeScreenRecorderError.noVideo)
+            try await recordingDelegate.waitForStart()
+            let startedAt = try await fallbackVideoTrack.waitForFirstFrame()
             mediaStartedAt = startedAt
             for track in audioTracks { try await track.waitForFirstSamples() }
+            try Task.checkCancellation()
             return startedAt
         } catch {
             try? await stopCapture(stream)
-            self.stream = nil
-            self.recordingOutput = nil
-            self.recordingDelegate = nil
-            self.fallbackVideoTrack = nil
-            self.fallbackVideoURL = nil
-            self.startClock = nil
+            try? await fallbackVideoTrack.finish()
+            try? FileManager.default.removeItem(at: fallbackURL)
             for track in audioTracks { await track.finish() }
-            audioTracks = []
+            clearSession()
             throw error
         }
+    }
+
+    private func clearSession() {
+        stream = nil
+        recordingOutput = nil
+        recordingDelegate = nil
+        fallbackVideoTrack = nil
+        fallbackVideoURL = nil
+        audioTracks = []
+        captureURL = nil
+        mediaStartedAt = nil
+        needsSystemAudio = false
     }
 
     static func makeStreamConfiguration(
@@ -131,6 +147,14 @@ final class NativeScreenRecorder: NSObject {
         configuration.height = evenVideoDimension(height)
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: 60)
         configuration.queueDepth = 8
+        // SCK's click indicator requires BGRA. Otherwise deliver the same
+        // video-range 4:2:0 as the H.264 output to both encoders.
+        if options.showClicks {
+            configuration.pixelFormat = kCVPixelFormatType_32BGRA
+        } else {
+            configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+        }
         // Record without cursor capture here; playback and export reapply the saved cursor preference after capture.
         configuration.showsCursor = false
         // These format settings apply to system audio. ScreenCaptureKit delivers
@@ -156,68 +180,79 @@ final class NativeScreenRecorder: NSObject {
     }
 
     func stop() async throws {
-        guard let stream else {
-            return
-        }
+        guard let stream, let recordingDelegate, let fallbackVideoTrack,
+              let captureURL, let fallbackVideoURL, let mediaStartedAt else { return }
+        defer { clearSession() }
 
-        defer {
-            self.stream = nil
-            recordingOutput = nil
-            recordingDelegate = nil
-            fallbackVideoTrack = nil
-            fallbackVideoURL = nil
-            startClock = nil
-            audioTracks = []
-            captureURL = nil
-            mediaStartedAt = nil
-        }
+        var stopError: Error?
         do {
             try await stopCapture(stream)
         } catch {
-            // ScreenCaptureKit can stop a stream itself (for example after an
-            // interruption) and deliver recordingOutputDidFinishRecording before
-            // the user presses Stop. Asking it to stop that same stream again
-            // produces SCStreamErrorDomain -3808, even though the MP4 is complete.
-            // Treat that terminal state as a normal stop so the completed file can
-            // be finalized instead of surfacing a misleading HUD failure.
-            guard Self.isAlreadyStoppedStreamError(error) || recordingDelegate?.hasFinished == true else {
-                for track in audioTracks { await track.finish() }
-                throw error
+            // SCK may already have stopped after an interruption (-3808).
+            if !Self.isAlreadyStoppedStreamError(error), !recordingDelegate.hasFinished {
+                stopError = error
             }
         }
-        for track in audioTracks { await track.finish() }
-        try await recordingDelegate?.waitForFinish()
-        try await fallbackVideoTrack?.finish()
-        if let captureURL, let fallbackVideoURL {
-            let nativeDuration = try await AVURLAsset(url: captureURL).load(.duration).seconds
-            let fallbackDuration = try await AVURLAsset(url: fallbackVideoURL).load(.duration).seconds
-            if fallbackDuration > nativeDuration + 0.5 {
-                _ = try FileManager.default.replaceItemAt(captureURL, withItemAt: fallbackVideoURL)
-            } else { try? FileManager.default.removeItem(at: fallbackVideoURL) }
-        }
-        if !audioTracks.isEmpty, let captureURL, let mediaStartedAt {
-            var sources: [ScreenCaptureAudioTrack.Result] = []
-            for track in audioTracks { sources.append(try await track.result()) }
-            try await ScreenCaptureAudioMuxer.replaceAudio(in: captureURL, sources: sources, videoStartedAt: mediaStartedAt)
-        }
 
+        // Each writer owns a separate serial queue. Drain them while SCK is
+        // closing the MP4, even on an error path.
+        async let backup: Void = fallbackVideoTrack.finish()
+        await withTaskGroup(of: Void.self) { group in
+            for track in audioTracks { group.addTask { await track.finish() } }
+        }
+        if let stopError { throw stopError }
+        try await recordingDelegate.waitForFinish()
+
+        let backupReady = (try? await backup) != nil
+        var sources: [ScreenCaptureAudioTrack.Result] = []
+        for track in audioTracks { sources.append(try await track.result()) }
+        try await Self.finalizeVideo(
+            at: captureURL, backup: backupReady ? fallbackVideoURL : nil,
+            sources: sources, needsSystemAudio: needsSystemAudio, startedAt: mediaStartedAt
+        )
+        try? FileManager.default.removeItem(at: fallbackVideoURL)
     }
 
-    private func shareableContent() async throws -> SCShareableContent {
-        try await withCheckedThrowingContinuation { continuation in
-            SCShareableContent.getExcludingDesktopWindows(
-                false,
-                onScreenWindowsOnly: true
-            ) { content, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else if let content {
-                    continuation.resume(returning: content)
-                } else {
-                    continuation.resume(throwing: NativeScreenRecorderError.unsupportedSource)
-                }
+    /// Audio can outlast a prematurely finalized video track, so comparing
+    /// container durations can miss a truncated recording.
+    private static func videoDuration(_ url: URL) async -> Double? {
+        let asset = AVURLAsset(url: url)
+        guard let track = try? await asset.loadTracks(withMediaType: .video).first,
+              let duration = try? await track.load(.timeRange).duration.seconds,
+              duration.isFinite, duration > 0 else { return nil }
+        return duration
+    }
+
+    static func finalizeVideo(
+        at url: URL, backup: URL?, sources: [ScreenCaptureAudioTrack.Result],
+        needsSystemAudio: Bool, startedAt: Date
+    ) async throws {
+        let nativeDuration = await videoDuration(url)
+        if let backup, let backupDuration = await videoDuration(backup),
+           nativeDuration.map({ backupDuration > $0 + 0.5 }) ?? true {
+            // System-only audio lives in the native MP4. Mix before replacing
+            // it so recovery never silently discards the only audio track.
+            var audio = sources
+            if audio.isEmpty, needsSystemAudio {
+                audio = [.init(url: url, startedAt: startedAt)]
+            }
+            if !audio.isEmpty {
+                try await ScreenCaptureAudioMuxer.replaceAudio(in: backup, sources: audio, videoStartedAt: startedAt)
+            }
+            try CaptureController.commitRecording(from: backup, to: url)
+        } else {
+            guard nativeDuration != nil else { throw NativeScreenRecorderError.noVideo }
+            if !sources.isEmpty {
+                try await ScreenCaptureAudioMuxer.replaceAudio(in: url, sources: sources, videoStartedAt: startedAt)
             }
         }
+    }
+
+    static func areaDisplayID(for area: CaptureArea, sourceDisplayID: UInt32?,
+                              available: [UInt32]) throws -> UInt32 {
+        guard let id = area.displayID ?? sourceDisplayID ?? available.first,
+              available.contains(id) else { throw NativeScreenRecorderError.missingDisplay }
+        return id
     }
 
     private func makeFilter(
@@ -263,13 +298,12 @@ final class NativeScreenRecorder: NSObject {
             guard let area = source.area else {
                 throw NativeScreenRecorderError.unsupportedSource
             }
-            let displayID = area.displayID ?? source.displayID
-            let display = displayID.flatMap { id in
-                content.displays.first(where: { $0.displayID == id })
-            } ?? content.displays.first
-            guard let display else {
+            let displayID = try Self.areaDisplayID(for: area, sourceDisplayID: source.displayID,
+                                                   available: content.displays.map(\.displayID))
+            guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
                 throw NativeScreenRecorderError.missingDisplay
             }
+            guard area.width > 0, area.height > 0 else { throw NativeScreenRecorderError.unsupportedSource }
 
             let sourceRect = sourceRect(for: area, display: display)
             let excludedApplications = openRecorderApplications(in: content)
@@ -325,9 +359,10 @@ final class NativeScreenRecorder: NSObject {
         guard let bundleID = source.ownerBundleID else {
             return nil
         }
-        return content.windows.first {
+        let matches = content.windows.filter {
             $0.owningApplication?.bundleIdentifier == bundleID && $0.title == source.name
         }
+        return matches.count == 1 ? matches.first : nil
     }
 
     private func verifyWindowIdentity(source: CaptureSource, window: SCWindow) throws {
@@ -371,28 +406,9 @@ final class NativeScreenRecorder: NSObject {
         )
     }
 
-    private func startCapture(_ stream: SCStream) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            stream.startCapture { error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume()
-                }
-            }
-        }
-    }
-
     private func stopCapture(_ stream: SCStream) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            stream.stopCapture { error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume()
-                }
-            }
-        }
+        let stopped = CaptureSignal.begin { stream.stopCapture(completionHandler: $0) }
+        try await stopped.wait(timeout: .seconds(15), failure: NativeScreenRecorderError.finishTimedOut)
     }
 
     static func isAlreadyStoppedStreamError(_ error: Error) -> Bool {
@@ -401,64 +417,31 @@ final class NativeScreenRecorder: NSObject {
     }
 }
 
-@available(macOS 15.0, *)
-private final class RecordingOutputDelegate: NSObject, SCRecordingOutputDelegate, @unchecked Sendable {
-    private var startContinuation: CheckedContinuation<Date, Error>?
-    private var finishContinuation: CheckedContinuation<Void, Error>?
-    private var startedAt: Date?
-    private var didFinish = false
-    private var failure: Error?
+final class RecordingOutputDelegate: NSObject, SCRecordingOutputDelegate, @unchecked Sendable {
+    private let start = CaptureSignal<Void>()
+    private let finish = CaptureSignal<Void>()
 
-    var hasFinished: Bool {
-        didFinish
-    }
+    var hasFinished: Bool { finish.succeeded }
 
-    func waitForStart() async throws -> Date {
-        if let failure {
-            throw failure
-        }
-        if let startedAt {
-            return startedAt
-        }
-        return try await withCheckedThrowingContinuation { continuation in
-            startContinuation = continuation
-        }
+    func waitForStart() async throws {
+        try await start.wait(timeout: .seconds(8), failure: NativeScreenRecorderError.noVideo)
     }
 
     func waitForFinish() async throws {
-        if let failure {
-            throw failure
-        }
-        if didFinish {
-            return
-        }
-        try await withCheckedThrowingContinuation { continuation in
-            finishContinuation = continuation
-        }
-    }
-
-    func fail(_ error: Error) {
-        failure = error
-        startContinuation?.resume(throwing: error)
-        startContinuation = nil
-        finishContinuation?.resume(throwing: error)
-        finishContinuation = nil
+        try await finish.wait(timeout: .seconds(30), failure: NativeScreenRecorderError.finishTimedOut)
     }
 
     func recordingOutputDidStartRecording(_ recordingOutput: SCRecordingOutput) {
-        let start = Date()
-        startedAt = start
-        startContinuation?.resume(returning: start)
-        startContinuation = nil
+        start.resolve(.success(()))
     }
 
     func recordingOutputDidFinishRecording(_ recordingOutput: SCRecordingOutput) {
-        didFinish = true
-        finishContinuation?.resume()
-        finishContinuation = nil
+        start.resolve(.failure(NativeScreenRecorderError.noVideo))
+        finish.resolve(.success(()))
     }
 
     func recordingOutput(_ recordingOutput: SCRecordingOutput, didFailWithError error: Error) {
-        fail(error)
+        start.resolve(.failure(error))
+        finish.resolve(.failure(error))
     }
 }

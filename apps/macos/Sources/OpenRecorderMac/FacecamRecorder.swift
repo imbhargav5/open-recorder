@@ -24,16 +24,29 @@ enum FacecamRecorderError: LocalizedError {
     }
 }
 
+/// AVFoundation may send a terminal callback before either the start
+/// callback or the user's Stop command. Keep both outcomes for that file.
+final class FacecamRecording: Sendable {
+    let start = CaptureSignal<Date>()
+    let finish = CaptureSignal<URL?>()
+
+    func complete(_ result: Result<URL?, Error>) {
+        switch result {
+        case .success:
+            start.resolve(.failure(FacecamRecorderError.recordingFailed("Camera stopped before recording started.")))
+        case .failure(let error):
+            start.resolve(.failure(error))
+        }
+        finish.resolve(result)
+    }
+}
+
 @MainActor
 final class FacecamRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
     private var session: AVCaptureSession?
     private var movieOutput: AVCaptureMovieFileOutput?
     private var preparedCameraDeviceID: String?
-    private var outputURL: URL?
-    private var startedAt: Date?
-    private var startContinuation: CheckedContinuation<Date, Error>?
-    private var finishContinuation: CheckedContinuation<URL?, Error>?
-    private var finishResult: Result<URL?, Error>?
+    private var recording: FacecamRecording?
     private var preparationGeneration = 0
 
     var isRecording: Bool {
@@ -76,7 +89,6 @@ final class FacecamRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
         self.session = session
         self.movieOutput = output
         self.preparedCameraDeviceID = cameraDeviceID
-        self.finishResult = nil
         facecamLog.notice("prepare(gen=\(generation)) completed, session running=\(session.isRunning, privacy: .public)")
     }
 
@@ -95,22 +107,25 @@ final class FacecamRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
             throw FacecamRecorderError.cannotAddMovieOutput
         }
 
-        if output.isRecording, let startedAt {
-            facecamLog.notice("start() already recording since \(startedAt.description, privacy: .public)")
-            return startedAt
+        let timeout = FacecamRecorderError.recordingFailed("Camera did not start recording in time.")
+        if let recording {
+            return try await recording.start.wait(timeout: .seconds(8), failure: timeout)
         }
+        try Task.checkCancellation()
 
         try FileManager.default.createDirectory(
             at: outputURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
 
-        self.outputURL = outputURL
-        self.finishResult = nil
-
-        return try await withCheckedThrowingContinuation { continuation in
-            startContinuation = continuation
-            output.startRecording(to: outputURL, recordingDelegate: self)
+        let recording = FacecamRecording()
+        self.recording = recording
+        output.startRecording(to: outputURL, recordingDelegate: self)
+        do {
+            return try await recording.start.wait(timeout: .seconds(8), failure: timeout)
+        } catch {
+            if self.recording === recording { cancel() }
+            throw error
         }
     }
 
@@ -139,27 +154,27 @@ final class FacecamRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
     }
 
     func stop() async throws -> URL? {
-        guard let output = movieOutput, output.isRecording else {
-            facecamLog.notice("stop() called while not recording (movieOutput=\(self.movieOutput != nil, privacy: .public)); returning outputURL=\(self.outputURL?.lastPathComponent ?? "nil", privacy: .public)")
-            let url = outputURL
+        guard let recording else {
             cleanup()
-            return url
+            return nil
         }
-
-        return try await withCheckedThrowingContinuation { continuation in
-            finishContinuation = continuation
+        defer {
+            if self.recording === recording { cleanup() }
+        }
+        if let output = movieOutput, output.isRecording {
             output.stopRecording()
         }
+        // isRecording can turn false before the file has been finalized.
+        return try await recording.finish.wait(
+            timeout: .seconds(30),
+            failure: FacecamRecorderError.recordingFailed("Camera did not finish saving in time.")
+        )
     }
 
     func cancel() {
         if movieOutput?.isRecording == true {
             movieOutput?.stopRecording()
         }
-        startContinuation?.resume(throwing: CancellationError())
-        startContinuation = nil
-        finishContinuation?.resume(throwing: CancellationError())
-        finishContinuation = nil
         cleanup()
     }
 
@@ -169,7 +184,8 @@ final class FacecamRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
         from connections: [AVCaptureConnection]
     ) {
         Task { @MainActor in
-            self.finishStartRecording()
+            guard self.movieOutput === output else { return }
+            self.recording?.start.resolve(.success(Date()))
         }
     }
 
@@ -181,10 +197,11 @@ final class FacecamRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
         from connections: [AVCaptureConnection]
     ) {
         Task { @MainActor in
+            guard self.movieOutput === output else { return }
             let origin = self.session?.synchronizationClock.flatMap {
                 CaptureMediaClock.date(for: startPTS, clock: $0)
             }
-            self.finishStartRecording(mediaStart: origin)
+            self.recording?.start.resolve(.success(origin ?? Date()))
         }
     }
 
@@ -195,15 +212,9 @@ final class FacecamRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
         error: Error?
     ) {
         Task { @MainActor in
+            guard self.movieOutput === output else { return }
             self.finishRecording(outputFileURL: outputFileURL, error: error)
         }
-    }
-
-    private func finishStartRecording(mediaStart: Date? = nil) {
-        let start = mediaStart ?? Date()
-        startedAt = start
-        startContinuation?.resume(returning: start)
-        startContinuation = nil
     }
 
     private func finishRecording(outputFileURL: URL, error: Error?) {
@@ -231,15 +242,8 @@ final class FacecamRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
         let fileSize = (try? FileManager.default.attributesOfItem(atPath: outputFileURL.path)[.size] as? Int64) ?? -1
         facecamLog.notice("finishRecording url=\(outputFileURL.lastPathComponent, privacy: .public) isSuccess=\(isSuccess, privacy: .public) fileSize=\(fileSize, privacy: .public) error=\(error?.localizedDescription ?? "none", privacy: .public)")
 
-        finishResult = result
-        switch result {
-        case .success(let url):
-            finishContinuation?.resume(returning: url)
-        case .failure(let error):
-            finishContinuation?.resume(throwing: error)
-        }
-        finishContinuation = nil
-        cleanup(keepOutputURL: true)
+        recording?.complete(result)
+        releaseSession()
     }
 
     private func cameraDevice(_ deviceID: String?) throws -> AVCaptureDevice {
@@ -258,7 +262,13 @@ final class FacecamRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
         throw FacecamRecorderError.cameraUnavailable
     }
 
-    private func cleanup(keepOutputURL: Bool = false) {
+    private func cleanup() {
+        recording?.complete(.failure(CancellationError()))
+        recording = nil
+        releaseSession()
+    }
+
+    private func releaseSession() {
         preparationGeneration += 1
         if let session, session.isRunning {
             session.stopRunning()
@@ -266,10 +276,5 @@ final class FacecamRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
         session = nil
         movieOutput = nil
         preparedCameraDeviceID = nil
-        startedAt = nil
-        if !keepOutputURL {
-            outputURL = nil
-        }
-        startContinuation = nil
     }
 }

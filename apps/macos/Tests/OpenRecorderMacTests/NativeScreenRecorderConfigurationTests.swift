@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreVideo
 import XCTest
 @preconcurrency import ScreenCaptureKit
 @testable import OpenRecorderMac
@@ -52,6 +53,8 @@ final class NativeScreenRecorderConfigurationTests: XCTestCase {
         XCTAssertFalse(configuration.excludesCurrentProcessAudio)
         XCTAssertFalse(configuration.showsCursor)
         XCTAssertFalse(configuration.showMouseClicks)
+        XCTAssertEqual(configuration.pixelFormat, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        XCTAssertEqual(configuration.colorMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         XCTAssertEqual(configuration.sourceRect, .zero)
     }
 
@@ -99,6 +102,7 @@ final class NativeScreenRecorderConfigurationTests: XCTestCase {
         XCTAssertNil(configuration.microphoneCaptureDeviceID)
         XCTAssertFalse(configuration.showsCursor)
         XCTAssertTrue(configuration.showMouseClicks)
+        XCTAssertEqual(configuration.pixelFormat, kCVPixelFormatType_32BGRA)
         XCTAssertEqual(configuration.sourceRect, CGRect(x: 20, y: 30, width: 640, height: 360))
     }
 

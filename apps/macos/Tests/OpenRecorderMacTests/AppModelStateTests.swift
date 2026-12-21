@@ -1460,6 +1460,71 @@ final class AppModelStateTests: XCTestCase {
         XCTAssertTrue(model.canStartNewCapture)
     }
 
+    func testScreenStartFailureReleasesSoundMonitorsAndRestoresSetup() async throws {
+        let name = "RecordingFailure-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer {
+            defaults.removePersistentDomain(forName: name)
+            CaptureAudioFeedback.shared.stopMonitoring()
+        }
+        let preferences = RecordingPreferencesStore(defaults: defaults)
+        preferences.setMouseClickSoundsEnabled(true)
+        let source = makeSource()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+        var monitorWasActive = false
+        let model = AppModel(
+            recordingPreferences: preferences,
+            startRecordingCapture: { _, _, _ in
+                monitorWasActive = CaptureAudioFeedback.shared.isMonitoring
+                throw AppModelTestError.backendUnavailable
+            },
+            runRecordingCountdown: { _ in }
+        )
+        model.setCaptureStateForTesting(.ready(.recording, source))
+        model.captureMachine.send(.recordingFilePrepared(source, url))
+        await waitForCondition { model.statusMessage == "Test backend unavailable" }
+        XCTAssertTrue(monitorWasActive)
+        XCTAssertFalse(CaptureAudioFeedback.shared.isMonitoring)
+        XCTAssertEqual(model.recordingPhase, .idle)
+        XCTAssertTrue(model.canStartNewCapture)
+        XCTAssertNil(model.activeRecordingStartDate)
+    }
+
+    func testCancellationDuringScreenStartDoesNotLeaveStartingState() async {
+        let source = makeSource()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+        let model = AppModel(
+            startRecordingCapture: { _, _, _ in throw CancellationError() },
+            runRecordingCountdown: { _ in }
+        )
+        model.setCaptureStateForTesting(.ready(.recording, source))
+        model.captureMachine.send(.recordingFilePrepared(source, url))
+        await waitForCondition { model.statusMessage == "Recording canceled." }
+        XCTAssertEqual(model.recordingPhase, .idle)
+        XCTAssertTrue(model.canStartNewCapture)
+    }
+
+    func testCameraStopsWhileScreenIsFinalizingEvenIfScreenStopFails() async throws {
+        var screenCompletion: CheckedContinuation<URL, Error>?
+        var cameraStopped = false
+        let model = AppModel(
+            stopRecording: {
+                try await withCheckedThrowingContinuation { screenCompletion = $0 }
+            },
+            stopFacecamRecording: {
+                cameraStopped = true
+                return nil
+            }
+        )
+        model.setCaptureStateForTesting(.recording(makeSource()))
+        model.stopRecording()
+        await waitForCondition { screenCompletion != nil && cameraStopped }
+        screenCompletion?.resume(throwing: AppModelTestError.backendUnavailable)
+        await waitForCondition { model.statusMessage == "Test backend unavailable" }
+        XCTAssertTrue(model.canStartNewCapture)
+        XCTAssertTrue(cameraStopped)
+    }
+
     func testStoppingRecordingWithoutWrittenFileReleasesCaptureState() async throws {
         let outputURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("missing-recording-\(UUID().uuidString).mp4")

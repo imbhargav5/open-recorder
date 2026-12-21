@@ -10,6 +10,7 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
     let audioURL: URL
     let reportURL: URL
     let outputType: SCStreamOutputType
+    private let firstSamples = CaptureSignal<Void>()
     private var firstDate: Date?
     private var writer: AVAssetWriter?
     private var input: AVAssetWriterInput?
@@ -17,7 +18,14 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
     private var lastEnd: CMTime?
     private var sampleCount = 0
     private var droppedBuffers = 0
-    private var failure: String?
+    private var failure: String? {
+        didSet {
+            if let failure {
+                firstSamples.resolve(.failure(NSError(domain: "OpenRecorderAudio", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: failure])))
+            }
+        }
+    }
     private var format: AudioStreamBasicDescription?
     private var closed = false
     private var pending: [CMSampleBuffer] = []
@@ -111,6 +119,7 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
                 pendingFrames = 0
                 break
             }
+            if sampleCount == 0 { firstSamples.resolve(.success(())) }
             sampleCount += frames
             lastEnd = buffer.presentationTimeStamp + CMTime(seconds: Double(frames) / (format?.mSampleRate ?? 48_000),
                 preferredTimescale: 1_000_000_000)
@@ -131,8 +140,20 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
             sampleQueue.async {
                 if self.finalizing && self.finishWaiters.isEmpty { continuation.resume(); return }
                 self.finishWaiters.append(continuation)
+                guard !self.closed else { return }
                 self.closed = true
                 self.drainPending()
+                // A stalled input can stay unready forever after the last
+                // sample. No more samples will arrive to trip the backlog cap.
+                self.sampleQueue.asyncAfter(deadline: .now() + 30) { [weak self] in
+                    guard let self, !self.finishWaiters.isEmpty else { return }
+                    self.failure = "Audio storage did not finish in time. The original capture has been preserved."
+                    self.droppedBuffers += self.pending.count
+                    self.pending.removeAll()
+                    self.pendingFrames = 0
+                    self.finalizeIfReady()
+                    self.completeFinish()
+                }
             }
         }
     }
@@ -153,6 +174,7 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
     }
 
     private func completeFinish() {
+        guard !finishWaiters.isEmpty else { return }
         writeReport()
         let waiters = finishWaiters
         finishWaiters.removeAll()
@@ -165,20 +187,9 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
     }
 
     func waitForFirstSamples() async throws {
-        for _ in 0..<200 {
-            let ready: Bool = try await withCheckedThrowingContinuation { continuation in
-                sampleQueue.async {
-                    if let failure = self.failure {
-                        continuation.resume(throwing: NSError(domain: "OpenRecorderAudio", code: 1,
-                            userInfo: [NSLocalizedDescriptionKey: failure]))
-                    } else { continuation.resume(returning: self.sampleCount > 0) }
-                }
-            }
-            if ready { return }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        throw NSError(domain: "OpenRecorderAudio", code: 2, userInfo: [NSLocalizedDescriptionKey:
+        let error = NSError(domain: "OpenRecorderAudio", code: 2, userInfo: [NSLocalizedDescriptionKey:
             "ScreenCaptureKit is not delivering audio from the selected input. Recording was stopped; check the selected microphone and try a short test."])
+        try await firstSamples.wait(timeout: .seconds(2), failure: error)
     }
 
     func result() async throws -> Result {
