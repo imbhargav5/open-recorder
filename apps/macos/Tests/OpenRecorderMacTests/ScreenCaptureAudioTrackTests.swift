@@ -5,6 +5,28 @@ import XCTest
 
 @MainActor
 final class ScreenCaptureAudioTrackTests: XCTestCase {
+    func testTemporaryBackupCleanupNeverRemovesOtherAudio() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let directory = root.appendingPathComponent("Audio Sources")
+        let backup = try ScreenCaptureAudioTrack(directory: directory, name: "system", outputType: .audio, recoveryOnly: true)
+        try Data().write(to: backup.audioURL)
+        backup.discardTemporaryBackup()
+        XCTAssertFalse(files.fileExists(atPath: directory.path))
+
+        let shared = try ScreenCaptureAudioTrack(directory: directory, name: "system", outputType: .audio, recoveryOnly: true)
+        let microphone = try ScreenCaptureAudioTrack(directory: directory, name: "microphone", outputType: .microphone)
+        try Data("retained".utf8).write(to: microphone.audioURL)
+        shared.discardTemporaryBackup()
+        microphone.discardTemporaryBackup()
+        XCTAssertEqual(try Data(contentsOf: microphone.audioURL), Data("retained".utf8))
+        try files.removeItem(at: microphone.audioURL)
+        let existing = try ScreenCaptureAudioTrack(directory: directory, name: "system", outputType: .audio, recoveryOnly: true)
+        existing.discardTemporaryBackup()
+        XCTAssertTrue(files.fileExists(atPath: directory.path))
+    }
+
     func testSystemAudioBackupRestoresDecodedTailBeyondBothPictures() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

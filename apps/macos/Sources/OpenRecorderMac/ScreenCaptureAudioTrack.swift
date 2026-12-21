@@ -1,5 +1,6 @@
 @preconcurrency import AVFoundation
 @preconcurrency import ScreenCaptureKit
+import Darwin
 import Foundation
 
 /// Records one ScreenCaptureKit audio source using its actual format description.
@@ -11,6 +12,7 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
     let reportURL: URL
     let outputType: SCStreamOutputType
     let recoveryOnly: Bool
+    private let createdTemporaryDirectory: Bool
     private let firstSamples = CaptureSignal<Void>()
     private var firstDate: Date?
     private var writer: AVAssetWriter?
@@ -38,11 +40,22 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
     init(directory: URL, name: String, outputType: SCStreamOutputType, recoveryOnly: Bool = false) throws {
         self.outputType = outputType
         self.recoveryOnly = recoveryOnly
+        createdTemporaryDirectory = recoveryOnly && !FileManager.default.fileExists(atPath: directory.path)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let base = directory.appendingPathComponent(name + "-" + UUID().uuidString)
         audioURL = base.appendingPathExtension(recoveryOnly ? "m4a" : "mov")
         reportURL = base.appendingPathExtension("json")
         super.init()
+    }
+
+    func discardTemporaryBackup() {
+        guard recoveryOnly else { return }
+        try? FileManager.default.removeItem(at: audioURL)
+        if createdTemporaryDirectory {
+            // Only remove an empty directory we created. Another capture may
+            // already have placed its own files alongside this one.
+            _ = rmdir(audioURL.deletingLastPathComponent().path)
+        }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,

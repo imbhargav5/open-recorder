@@ -99,7 +99,12 @@ final class NativeScreenRecorder: NSObject {
                     directory: directory, name: name + (type == .microphone ? "-microphone" : "-system"),
                     outputType: type, recoveryOnly: recoveryOnly
                 )
-                try stream.addStreamOutput(track, type: type, sampleHandlerQueue: track.sampleQueue)
+                do {
+                    try stream.addStreamOutput(track, type: type, sampleHandlerQueue: track.sampleQueue)
+                } catch {
+                    track.discardTemporaryBackup()
+                    throw error
+                }
                 audioTracks.append(track)
             } catch {
                 // The optional backup must not prevent normal system-only capture.
@@ -130,7 +135,7 @@ final class NativeScreenRecorder: NSObject {
             try? FileManager.default.removeItem(at: fallbackURL)
             for track in audioTracks {
                 await track.finish()
-                if track.recoveryOnly { try? FileManager.default.removeItem(at: track.audioURL) }
+                track.discardTemporaryBackup()
             }
             clearSession()
             throw error
@@ -205,14 +210,15 @@ final class NativeScreenRecorder: NSObject {
               let captureURL, let fallbackVideoURL, let mediaStartedAt else { throw NativeScreenRecorderError.noVideo }
         defer { clearSession() }
 
-        var stopError: Error?
+        // The selected window can close before the user asks us to stop.
+        // SCK may report a successful finish and then "already stopped".
+        var interrupted = recordingDelegate.hasFinished
+        var waitForFinish = true
         do {
             try await stopCapture(stream)
         } catch {
-            // SCK may already have stopped after an interruption (-3808).
-            if !Self.isAlreadyStoppedStreamError(error), !recordingDelegate.hasFinished {
-                stopError = error
-            }
+            interrupted = true
+            waitForFinish = Self.isAlreadyStoppedStreamError(error) || recordingDelegate.hasFinished
         }
 
         // Each writer owns a separate serial queue. Drain them while SCK is
@@ -221,9 +227,9 @@ final class NativeScreenRecorder: NSObject {
         await withTaskGroup(of: Void.self) { group in
             for track in audioTracks { group.addTask { await track.finish() } }
         }
-        if stopError == nil {
+        if waitForFinish {
             do { try await recordingDelegate.waitForFinish() }
-            catch { stopError = error }
+            catch { interrupted = true }
         }
 
         let backupReady = (try? await backup) != nil
@@ -231,15 +237,15 @@ final class NativeScreenRecorder: NSObject {
         for track in audioTracks {
             if let source = try? await track.result() { sources.append(source) }
         }
-        let warnings = try await Self.finalizeVideo(
+        var warnings = try await Self.finalizeVideo(
             at: captureURL, backup: backupReady ? fallbackVideoURL : nil,
             sources: sources, needsSystemAudio: needsSystemAudio, startedAt: mediaStartedAt,
-            needsMicrophone: needsMicrophone, interrupted: stopError != nil
+            needsMicrophone: needsMicrophone, interrupted: interrupted
         )
         if warnings.isEmpty {
-            for track in audioTracks where track.recoveryOnly {
-                try? FileManager.default.removeItem(at: track.audioURL)
-            }
+            for track in audioTracks { track.discardTemporaryBackup() }
+        } else if audioTracks.contains(where: { FileManager.default.fileExists(atPath: $0.audioURL.path) }) {
+            warnings.append("Separate sound files are in Audio Sources next to the recording.")
         }
         return warnings
     }
