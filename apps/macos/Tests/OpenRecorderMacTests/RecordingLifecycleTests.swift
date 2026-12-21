@@ -223,9 +223,9 @@ final class RecordingLifecycleTests: XCTestCase {
         corrupt.resetBytes(in: payload)
         let truncated = Data(complete.prefix(Int(last.offset)))
 
-        // Both headers advertise the full duration. The valid backup is the
-        // same length, so comparing time ranges alone would throw it away.
-        for (damage, interrupted) in [(truncated, false), (corrupt, true)] {
+        // A successful finish callback and a full-length track do not prove
+        // the picture is readable. Never discard the only playable copy.
+        for (damage, interrupted) in [(truncated, false), (corrupt, false), (corrupt, true)] {
             let primary = directory.appendingPathComponent("primary.mp4")
             let backup = directory.appendingPathComponent("backup.mp4")
             try damage.write(to: primary)

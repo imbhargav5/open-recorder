@@ -33,16 +33,14 @@ extension NativeScreenRecorder {
               let track = try? await asset.loadTracks(withMediaType: .video).first,
               let range = await validRange(of: track), range.end.seconds > minimum else { return nil }
 
-        // An intact MP4 header can advertise frames beyond EOF. Check the
-        // final sample without starting a decoder on a healthy native stop.
+        // An intact MP4 header can advertise frames beyond EOF.
         if let sample = track.makeSampleCursorAtLastSampleInDecodeOrder()?.currentSampleStorageRange,
            sample.offset >= 0, let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize {
             guard sample.length > 0, sample.length <= Int64(size) - sample.offset else { return nil }
             if !verifyFrame { return range.end.seconds }
         }
 
-        // For an interruption or a candidate replacement, check that the
-        // last picture can actually be decoded, even if the byte count fits.
+        // A full-length file can still contain unreadable samples.
         let generator = AVAssetImageGenerator(asset: asset)
         generator.maximumSize = CGSize(width: 64, height: 64)
         generator.requestedTimeToleranceBefore = CMTime(seconds: 0.08, preferredTimescale: 600)
@@ -60,7 +58,16 @@ extension NativeScreenRecorder {
         needsSystemAudio: Bool, startedAt: Date,
         needsMicrophone: Bool = false, interrupted: Bool = false
     ) async throws -> [String] {
-        let nativeEnd = await videoEnd(at: url, verifyFrame: interrupted)
+        // A clean callback does not prove that the encoded frames are intact.
+        // Check the picture before discarding a backup, in parallel with sound.
+        async let checkedPrimary = Self.videoEnd(at: url, verifyFrame: interrupted || backup != nil)
+        var audio: [AudioSource] = []
+        for source in sources {
+            guard source.outputType == .microphone ? needsMicrophone : needsSystemAudio else { continue }
+            if let track = await AudioSource(source, relativeTo: startedAt) { audio.append(track) }
+        }
+
+        let nativeEnd = await checkedPrimary
         var picture = url
         var videoEnd = nativeEnd
         let minimum = nativeEnd.map { $0 + (interrupted ? 0 : 0.5) } ?? 0
@@ -74,12 +81,6 @@ extension NativeScreenRecorder {
         if interrupted {
             warnings.append("Screen capture was interrupted. Check the end of the saved video.")
         }
-        var audio: [AudioSource] = []
-        for source in sources {
-            guard source.outputType == .microphone ? needsMicrophone : needsSystemAudio else { continue }
-            if let track = await AudioSource(source, relativeTo: startedAt) { audio.append(track) }
-        }
-
         let missingMic = needsMicrophone && !audio.contains { $0.source.outputType == .microphone }
         let missingSystem = needsSystemAudio && !audio.contains { $0.source.outputType == .audio }
         // A native recording mixes its inputs. Never add that mix to an
