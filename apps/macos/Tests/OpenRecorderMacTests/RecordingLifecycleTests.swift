@@ -61,7 +61,7 @@ final class RecordingLifecycleTests: XCTestCase {
     }
 
     func testMissingCallbackTimesOutAndIgnoresLateSuccess() async throws {
-        let signal = CaptureSignal<Void>()
+        let signal = CaptureSignal<Void>.begin { _ in }
         do {
             try await signal.wait(timeout: .milliseconds(10), failure: NativeScreenRecorderError.finishTimedOut)
             XCTFail("Expected a timeout")
@@ -80,6 +80,30 @@ final class RecordingLifecycleTests: XCTestCase {
             try await task.value
             XCTFail("Expected cancellation")
         } catch is CancellationError {}
+    }
+
+    func testCancelledAndExpiredWaitersDoNotFinishTheWriter() async throws {
+        let signal = CaptureSignal<Int>()
+        let survivor = Task {
+            try await signal.wait(timeout: .seconds(3), failure: NativeScreenRecorderError.noVideo)
+        }
+        let cancelled = Task {
+            try await signal.wait(timeout: .seconds(3), failure: NativeScreenRecorderError.noVideo)
+        }
+        do {
+            _ = try await signal.wait(timeout: .milliseconds(20), failure: NativeScreenRecorderError.finishTimedOut)
+            XCTFail("Expected just this wait to time out")
+        } catch NativeScreenRecorderError.finishTimedOut {}
+        cancelled.cancel()
+        do {
+            _ = try await cancelled.value
+            XCTFail("Expected a cancelled wait")
+        } catch is CancellationError {}
+        signal.resolve(.success(7))
+        let other = try await survivor.value
+        let retry = try await signal.wait(timeout: .seconds(1), failure: NativeScreenRecorderError.noVideo)
+        XCTAssertEqual(other, 7)
+        XCTAssertEqual(retry, 7)
     }
 
     func testDisconnectedAreaNeverFallsBackToAnUnrelatedScreen() throws {
