@@ -74,6 +74,35 @@ struct ProjectLibraryComparator: SortComparator, Equatable, Sendable {
 }
 
 enum ProjectLibraryQuery {
+    /// A view needs at most two result lists. Reuse them while the user
+    /// switches tabs, then invalidate both when any input to the query changes.
+    @MainActor
+    final class Cache {
+        private var library: [ProjectSummary] = []
+        private var query = ""
+        private var order: [ProjectLibraryComparator] = []
+        private var results: [ProjectLibraryTab: [ProjectSummary]] = [:]
+        private(set) var recordingCount = 0
+
+        func projects(from projects: [ProjectSummary], tab: ProjectLibraryTab, searchText: String,
+                      sortOrder: [ProjectLibraryComparator]) -> [ProjectSummary] {
+            let changed = library != projects
+            if changed || query != searchText || order != sortOrder {
+                if changed {
+                    library = projects
+                    recordingCount = projects.count { $0.mediaKind == .video }
+                }
+                query = searchText
+                order = sortOrder
+                results.removeAll(keepingCapacity: true)
+            }
+            if let rows = results[tab] { return rows }
+            let rows = ProjectLibraryQuery.projects(from: projects, tab: tab, searchText: searchText, sortOrder: sortOrder)
+            results[tab] = rows
+            return rows
+        }
+    }
+
     static func projects(
         from projects: [ProjectSummary],
         tab: ProjectLibraryTab,
