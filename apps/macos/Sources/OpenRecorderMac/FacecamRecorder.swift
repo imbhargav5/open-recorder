@@ -158,17 +158,35 @@ final class FacecamRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
             cleanup()
             return nil
         }
-        defer {
-            if self.recording === recording { cleanup() }
-        }
         if let output = movieOutput, output.isRecording {
             output.stopRecording()
         }
         // isRecording can turn false before the file has been finalized.
-        return try await recording.finish.wait(
-            timeout: .seconds(30),
-            failure: FacecamRecorderError.recordingFailed("Camera did not finish saving in time.")
-        )
+        do {
+            let url = try await recording.finish.wait(
+                timeout: .seconds(30),
+                failure: FacecamRecorderError.recordingFailed("Camera did not finish saving in time.")
+            )
+            if self.recording === recording { cleanup() }
+            return url
+        } catch {
+            // A cancelled observer must leave the delegate and other waiters intact.
+            if !(error is CancellationError), self.recording === recording { cleanup() }
+            throw error
+        }
+    }
+
+    /// On a failed or missing callback, even a non-empty MOV can be an
+    /// unfinished header. Only link a file with an actual decodable frame.
+    static func isPlayableMovie(at url: URL) async -> Bool {
+        let asset = AVURLAsset(url: url)
+        guard (try? await asset.load(.isPlayable)) == true,
+              let track = try? await asset.loadTracks(withMediaType: .video).first,
+              let range = try? await track.load(.timeRange),
+              range.duration.isNumeric, range.duration > .zero else { return false }
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.maximumSize = CGSize(width: 64, height: 64)
+        return (try? await generator.image(at: range.start)) != nil
     }
 
     func cancel() {
@@ -223,9 +241,7 @@ final class FacecamRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
             let successfullyFinished = error.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool
                 ?? (error.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? NSNumber)?.boolValue
                 ?? false
-            let fileExists = FileManager.default.fileExists(atPath: outputFileURL.path)
-            let fileSize = (try? FileManager.default.attributesOfItem(atPath: outputFileURL.path)[.size] as? Int64) ?? 0
-            isSuccess = successfullyFinished || (fileExists && fileSize > 0)
+            isSuccess = successfullyFinished
         } else {
             isSuccess = true
         }

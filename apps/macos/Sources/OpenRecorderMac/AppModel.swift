@@ -87,6 +87,12 @@ final class AppModel: ObservableObject {
         set { sendAppShell(.sectionSelected(newValue)) }
     }
     @Published private(set) var captureState: CaptureState = .setup(.recording)
+    struct RecordingNotice {
+        let editorID: UUID?
+        let url: URL
+        let message: String
+    }
+    @Published var recordingNotice: RecordingNotice?
     var paths: AppPaths? {
         get { appShell.state.paths }
         set { sendAppShell(.pathsChanged(newValue)) }
@@ -212,6 +218,7 @@ final class AppModel: ObservableObject {
     private var activeFacecamStartedAt: Date?
     private var activeFacecamURL: URL?
     private var facecamPrewarmTask: Task<Void, Never>?
+    private var cameraSetupID: UUID?
     private var backendRefreshTask: Task<Bool, Never>?
     private var backendRefreshGeneration = 0
     private var projectMutationVersion = 0
@@ -1655,9 +1662,19 @@ final class AppModel: ObservableObject {
 
     private func runRecordingStartFlow(source selectedSource: CaptureSource, outputURL: URL) async {
         var reachedCapture = false
+        let setupID = UUID()
         do {
             var options = pendingRecordingOptions ?? currentCaptureOptions
             pendingRecordingOptions = nil
+            cameraSetupID = options.includeCamera ? setupID : nil
+            defer {
+                // A camera can finish preparing after the editor replaced this
+                // countdown. Release it only if a new setup hasn't claimed it.
+                if cameraSetupID == setupID {
+                    cameraSetupID = nil
+                    if Task.isCancelled && !reachedCapture { cancelFacecam() }
+                }
+            }
             facecamLog.notice("runRecordingStartFlow: options.includeCamera=\(options.includeCamera, privacy: .public) deviceID=\(options.cameraDeviceID ?? "default", privacy: .public)")
 
             if !options.includeCamera, facecamRecorder.isPrepared || facecamRecorder.isRecording {
@@ -1697,7 +1714,7 @@ final class AppModel: ObservableObject {
             // track and produce two cameras in the finished recording.
             requestWindow(.closeCameraBubble)
             try await runRecordingCountdown(selectedSource)
-            guard !Task.isCancelled else { return }
+            try Task.checkCancellation()
 
             if !options.includeCamera, facecamRecorder.isPrepared || facecamRecorder.isRecording {
                 // Same guard as above, repeated post-countdown: whatever is turning the
@@ -1835,12 +1852,19 @@ final class AppModel: ObservableObject {
             let outputURL = try await stopRecordingCapture()
             let captureStopped = ProcessInfo.processInfo.systemUptime
             async let savedTelemetry = telemetry?.save(to: CursorTelemetryRecorder.telemetryURL(for: outputURL))
-            let facecamURL: URL?
+            var warnings: [String] = []
+            var facecamURL: URL?
             do {
-                facecamURL = try await stoppedCamera ?? activeFacecamURL
+                facecamURL = try await stoppedCamera
             } catch {
-                facecamURL = nil
                 facecamLog.error("stopFacecam threw: \(error.localizedDescription, privacy: .public)")
+            }
+            if facecamURL == nil, let expected = activeFacecamURL {
+                if await FacecamRecorder.isPlayableMovie(at: expected) {
+                    facecamURL = expected
+                } else {
+                    warnings.append("Camera video could not be attached. Check \(expected.lastPathComponent) in the recording folder.")
+                }
             }
             let cursorTelemetryURL = await savedTelemetry
             let telemetrySaved = ProcessInfo.processInfo.systemUptime
@@ -1895,13 +1919,23 @@ final class AppModel: ObservableObject {
                     ))
                     let presented = ProcessInfo.processInfo.systemUptime
                     performanceLog.notice("Stop-to-editor dispatch: \(presented - stopStart)s; capture stop: \(captureStopped - stopStart)s; facecam/telemetry: \(telemetrySaved - captureStopped)s; duration/zoom: \(analysisFinished - telemetrySaved)s; registration: \(registered - analysisFinished)s; presentation dispatch: \(presented - registered)s")
-                    if case .failed(let message) = summary {
-                        statusMessage = "Saved \(title), but the editable project could not be created: \(message)"
-                    } else {
-                        statusMessage = "Saved \(title)"
+                    if warnings.isEmpty {
+                        if case .failed(let message) = summary {
+                            statusMessage = "Saved \(title), but the editable project could not be created: \(message)"
+                        } else {
+                            statusMessage = "Saved \(title)"
+                        }
                     }
                 } else if case .stoppingRecording = captureState.phase {
                     dispatch(.recordingStopped(message: nil))
+                }
+                if !warnings.isEmpty {
+                    if case .failed(let failure) = summary {
+                        warnings.append("The editable project could not be created. \(failure)")
+                    }
+                    let message = warnings.joined(separator: "\n")
+                    recordingNotice = RecordingNotice(editorID: lastEditorSession?.id, url: outputURL, message: message)
+                    statusMessage = "Saved \(title). \(message)"
                 }
             } else {
                 dispatch(.recordingStopped(message: "Recording stopped before a file was written."))
@@ -2647,7 +2681,7 @@ final class AppModel: ObservableObject {
 
         var resolvedAnchor: FacecamAnchor = .bottomRight
 
-        if let bubbleWindow = NSApp.windows.first(where: { $0.title == "Camera Preview" }) {
+        if let bubbleWindow = NSApp?.windows.first(where: { $0.title == "Camera Preview" }) {
             let windowFrame = bubbleWindow.frame
             let targetScreen: NSScreen = {
                 if let source,
@@ -3031,6 +3065,7 @@ final class AppModel: ObservableObject {
     }
 
     private func prewarmSelectedFacecamIfNeeded() {
+        cameraSetupID = nil
         let options = currentCaptureOptions
         facecamPrewarmTask?.cancel()
         facecamPrewarmTask = Task { @MainActor [weak self] in
@@ -3089,6 +3124,7 @@ final class AppModel: ObservableObject {
     }
 
     private func cancelFacecam() {
+        cameraSetupID = nil
         if let cancelFacecamRecording {
             cancelFacecamRecording()
         } else {
