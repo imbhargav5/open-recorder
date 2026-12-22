@@ -28,7 +28,7 @@ final class OpenRecorderAppDelegate: NSObject, NSApplicationDelegate {
             self.model = model
             hudPanelController.attach(model: model)
         }
-        pendingFileURLs.append(contentsOf: launchArgumentFileURLs())
+        if !didBootstrapModel { pendingFileURLs.append(contentsOf: launchArgumentFileURLs()) }
         flushPendingFileURLs()
         handleWindowCommand(model.windowCommand)
         if !didBootstrapModel {
@@ -471,15 +471,22 @@ final class OpenRecorderStatusItemController: NSObject {
         }
 
         cancellables.removeAll()
-        model.objectWillChange
-            .sink { [weak self] _ in
-                DispatchQueue.main.async {
-                    self?.updateStatusItem()
-                }
+        model.$captureState
+            .combineLatest(model.capture.$isRecording, model.$shortcutPreferences)
+            .map { state, recording, preferences -> String? in
+                guard state.isDirectStopState(runtimeIsRecording: recording) else { return nil }
+                let shortcut = preferences.item(for: .toggleRecording)
+                return shortcut.isEnabled ? "Stop Recording (\(shortcut.keyCombination.displayString))" : "Stop Recording"
+            }
+            .removeDuplicates()
+            .sink { [weak self] stopTitle in
+                guard let button = self?.statusItem?.button else { return }
+                button.image = OpenRecorderMenuBarIcon.image
+                button.contentTintColor = stopTitle == nil ? nil : .systemRed
+                button.toolTip = stopTitle ?? "Open Recorder"
+                button.setAccessibilityLabel(stopTitle == nil ? "Open Recorder" : "Stop Recording")
             }
             .store(in: &cancellables)
-
-        updateStatusItem()
     }
 
     @objc private func statusItemClicked() {
@@ -496,24 +503,6 @@ final class OpenRecorderStatusItemController: NSObject {
     private var isDirectStopState: Bool {
         guard let model else { return false }
         return model.captureState.isDirectStopState(runtimeIsRecording: model.capture.isRecording)
-    }
-
-    private func updateStatusItem() {
-        guard let button = statusItem?.button else { return }
-
-        if isDirectStopState {
-            button.image = OpenRecorderMenuBarIcon.image
-            button.contentTintColor = .systemRed
-            let shortcut = model?.shortcutPreferences.item(for: .toggleRecording)
-            let hint = shortcut.flatMap { $0.isEnabled ? " (\($0.keyCombination.displayString))" : nil } ?? ""
-            button.toolTip = "Stop Recording\(hint)"
-            button.setAccessibilityLabel("Stop Recording")
-        } else {
-            button.image = OpenRecorderMenuBarIcon.image
-            button.contentTintColor = nil
-            button.toolTip = "Open Recorder"
-            button.setAccessibilityLabel("Open Recorder")
-        }
     }
 
     private func showMenu() {
@@ -723,51 +712,13 @@ final class GlobalRecordingHotKeyController {
         cancellables.removeAll()
         self.model = model
 
+        // Install the initial bindings once. Combine emits the current values
+        // immediately and then one coherent snapshot per subsequent change.
         model.$captureState
-            .sink { [weak self, weak model] state in
-                guard let model else { return }
-                self?.syncRegistration(
-                    captureState: state,
-                    runtimeIsRecording: model.capture.isRecording,
-                    shortcuts: model.shortcutPreferences,
-                    shortcutRecorderIsActive: model.isShortcutRecorderActive
-                )
-            }
-            .store(in: &cancellables)
-
-        model.capture.$isRecording
-            .sink { [weak self, weak model] isRecording in
-                guard let model else { return }
-                self?.syncRegistration(
-                    captureState: model.captureState,
-                    runtimeIsRecording: isRecording,
-                    shortcuts: model.shortcutPreferences,
-                    shortcutRecorderIsActive: model.isShortcutRecorderActive
-                )
-            }
-            .store(in: &cancellables)
-
-        model.$shortcutPreferences
-            .sink { [weak self, weak model] shortcuts in
-                guard let model else { return }
-                self?.syncRegistration(
-                    captureState: model.captureState,
-                    runtimeIsRecording: model.capture.isRecording,
-                    shortcuts: shortcuts,
-                    shortcutRecorderIsActive: model.isShortcutRecorderActive
-                )
-            }
-            .store(in: &cancellables)
-
-        model.$isShortcutRecorderActive
-            .sink { [weak self, weak model] isActive in
-                guard let model else { return }
-                self?.syncRegistration(
-                    captureState: model.captureState,
-                    runtimeIsRecording: model.capture.isRecording,
-                    shortcuts: model.shortcutPreferences,
-                    shortcutRecorderIsActive: isActive
-                )
+            .combineLatest(model.capture.$isRecording, model.$shortcutPreferences, model.$isShortcutRecorderActive)
+            .sink { [weak self] state, recording, shortcuts, active in
+                self?.syncRegistration(captureState: state, runtimeIsRecording: recording,
+                                       shortcuts: shortcuts, shortcutRecorderIsActive: active)
             }
             .store(in: &cancellables)
 
@@ -775,13 +726,6 @@ final class GlobalRecordingHotKeyController {
             guard let model else { return }
             self?.syncRegistration(captureState: model.captureState, runtimeIsRecording: model.capture.isRecording, shortcuts: model.shortcutPreferences, shortcutRecorderIsActive: model.isShortcutRecorderActive)
         }.store(in: &cancellables)
-
-        syncRegistration(
-            captureState: model.captureState,
-            runtimeIsRecording: model.capture.isRecording,
-            shortcuts: model.shortcutPreferences,
-            shortcutRecorderIsActive: model.isShortcutRecorderActive
-        )
     }
 
     private func syncRegistration(
@@ -937,8 +881,9 @@ final class GlobalRecordingHotKeyController {
     }
 }
 
+@MainActor
 private enum OpenRecorderMenuBarIcon {
-    static var image: NSImage {
+    static let image: NSImage = {
         let image = resourceURL
             .flatMap(NSImage.init(contentsOf:)) ??
             NSImage(systemSymbolName: "record.circle", accessibilityDescription: "Open Recorder") ??
@@ -946,7 +891,7 @@ private enum OpenRecorderMenuBarIcon {
         image.size = NSSize(width: 18, height: 18)
         image.isTemplate = true
         return image
-    }
+    }()
 
     private static var resourceURL: URL? {
         OpenRecorderResources.url(forResource: "OpenRecorderMenuBarIcon", withExtension: "png")
