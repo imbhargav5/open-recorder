@@ -1337,7 +1337,9 @@ final class AppModelStateTests: XCTestCase {
                 guard FileManager.default.createFile(atPath: outputURL.path, contents: Data("png".utf8)) else {
                     throw TestScreenshotError.writeFailed
                 }
-            }
+            },
+            rememberScreenshot: { _ in },
+            registerCapturedMedia: registerTestCapture
         )
         let source = makeSource()
 
@@ -1386,7 +1388,9 @@ final class AppModelStateTests: XCTestCase {
                 guard FileManager.default.createFile(atPath: outputURL.path, contents: Data("png".utf8)) else {
                     throw TestScreenshotError.writeFailed
                 }
-            }
+            },
+            rememberScreenshot: { _ in },
+            registerCapturedMedia: registerTestCapture
         )
         model.installNativeWindowCommandHandler { command in
             handledCommands.append(command)
@@ -1458,6 +1462,170 @@ final class AppModelStateTests: XCTestCase {
         XCTAssertNil(model.currentVideoURL)
         XCTAssertNotEqual(model.windowCommand?.action, .showStudio)
         XCTAssertTrue(model.canStartNewCapture)
+    }
+
+    func testScreenStartFailureReleasesSoundMonitorsAndRestoresSetup() async throws {
+        let name = "RecordingFailure-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer {
+            defaults.removePersistentDomain(forName: name)
+            CaptureAudioFeedback.shared.stopMonitoring()
+        }
+        let preferences = RecordingPreferencesStore(defaults: defaults)
+        preferences.setMouseClickSoundsEnabled(true)
+        let source = makeSource()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+        var monitorWasActive = false
+        let model = AppModel(
+            recordingPreferences: preferences,
+            startRecordingCapture: { _, _, _ in
+                monitorWasActive = CaptureAudioFeedback.shared.isMonitoring
+                throw AppModelTestError.backendUnavailable
+            },
+            runRecordingCountdown: { _ in }
+        )
+        model.setCaptureStateForTesting(.ready(.recording, source))
+        model.captureMachine.send(.recordingFilePrepared(source, url))
+        await waitForCondition { model.statusMessage == "Test backend unavailable" }
+        XCTAssertTrue(monitorWasActive)
+        XCTAssertFalse(CaptureAudioFeedback.shared.isMonitoring)
+        XCTAssertEqual(model.recordingPhase, .idle)
+        XCTAssertTrue(model.canStartNewCapture)
+        XCTAssertNil(model.activeRecordingStartDate)
+    }
+
+    func testCancellationDuringScreenStartDoesNotLeaveStartingState() async {
+        let source = makeSource()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+        let model = AppModel(
+            startRecordingCapture: { _, _, _ in throw CancellationError() },
+            runRecordingCountdown: { _ in }
+        )
+        model.setCaptureStateForTesting(.ready(.recording, source))
+        model.captureMachine.send(.recordingFilePrepared(source, url))
+        await waitForCondition { model.statusMessage == "Recording canceled." }
+        XCTAssertEqual(model.recordingPhase, .idle)
+        XCTAssertTrue(model.canStartNewCapture)
+    }
+
+    func testCameraStopsWhileScreenIsFinalizingEvenIfScreenStopFails() async throws {
+        var screenCompletion: CheckedContinuation<URL, Error>?
+        var cameraStopped = false
+        let model = AppModel(
+            stopRecording: {
+                try await withCheckedThrowingContinuation { screenCompletion = $0 }
+            },
+            stopFacecamRecording: {
+                cameraStopped = true
+                return nil
+            }
+        )
+        model.setCaptureStateForTesting(.recording(makeSource()))
+        model.stopRecording()
+        await waitForCondition { screenCompletion != nil && cameraStopped }
+        screenCompletion?.resume(throwing: AppModelTestError.backendUnavailable)
+        await waitForCondition { model.statusMessage == "Test backend unavailable" }
+        XCTAssertTrue(model.canStartNewCapture)
+        XCTAssertTrue(cameraStopped)
+    }
+
+    func testCameraStopTimeoutRecoversPlayableMovieAndWarnsForUnfinishedFile() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        _ = try await AudioSynchronizationTests.makeMovie(in: directory)
+        let screen = directory.appendingPathComponent("source.mp4")
+        let video = directory.appendingPathComponent("video.mov")
+        let camera = directory.appendingPathComponent("source.facecam.mov")
+        let registered = directory.appendingPathComponent("registered.json")
+        let source = makeSource()
+        let start = Date()
+        for finalized in [true, false] {
+            let model = AppModel(
+                startRecordingCapture: { _, _, _ in start },
+                stopRecording: { screen },
+                prepareFacecamRecording: { _ in },
+                startFacecamRecording: { url, _ in
+                    if finalized {
+                        try FileManager.default.copyItem(at: video, to: url)
+                    } else {
+                        try Data("incomplete".utf8).write(to: url)
+                    }
+                    return start.addingTimeInterval(-0.25)
+                },
+                stopFacecamRecording: { throw FacecamRecorderError.recordingFailed("Timed out") },
+                runRecordingCountdown: { _ in },
+                registerCapturedMedia: { _, data in
+                    try data.write(to: registered)
+                    return ProjectSummary(id: "1", title: "Fixture", path: registered.path,
+                        recordingPath: screen.path, sourceName: "Display", createdAt: "1", updatedAt: "1",
+                        lastOpenedAt: "1", missing: false)
+                }
+            )
+            model.captureOptions.send(.cameraEnabledChanged(true))
+            model.setCaptureStateForTesting(.ready(.recording, source))
+            model.captureMachine.send(.recordingFilePrepared(source, screen))
+            await waitForCondition { model.recordingPhase == .recording }
+            model.stopRecording()
+            await waitForCondition { model.windowCommand?.action == .showStudio }
+            let editor = try XCTUnwrap(model.windowCommand?.editorSession)
+            let session = try XCTUnwrap(editor.recordingSession)
+            let payload = try JSONSerialization.jsonObject(with: Data(contentsOf: registered)) as? [String: Any]
+            let stored = try XCTUnwrap(payload?["recordingSession"] as? [String: Any])
+            XCTAssertEqual(stored["facecamVideoPath"] as? String, session.facecamVideoPath)
+            XCTAssertEqual(session.facecamVideoPath, finalized ? camera.path : nil)
+            XCTAssertEqual(session.facecamOffsetMs, finalized ? -250 : nil)
+            XCTAssertEqual(model.recordingNotice == nil, finalized)
+            if !finalized {
+                XCTAssertEqual(model.recordingNotice?.editorID, editor.id)
+                XCTAssertTrue(model.statusMessage.contains(camera.lastPathComponent))
+            }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: camera.path))
+        }
+    }
+
+    func testCancelledPreparationReleasesOnlyItsOwnCamera() async throws {
+        let source = makeSource()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+        for restart in [false, true] {
+            var first: CheckedContinuation<Void, Never>?
+            var second: CheckedContinuation<Void, Never>?
+            var cleanupCount = 0
+            var resumed = false
+            let model = AppModel(
+                prepareFacecamRecording: { _ in
+                    if first == nil {
+                        await withCheckedContinuation { first = $0 }
+                        resumed = true
+                    } else {
+                        await withCheckedContinuation { second = $0 }
+                    }
+                },
+                startFacecamRecording: { _, _ in
+                    XCTFail("The cancelled setup must never start capture")
+                    throw CancellationError()
+                },
+                cancelFacecamRecording: { cleanupCount += 1 },
+                runRecordingCountdown: { _ in try Task.checkCancellation() }
+            )
+            model.captureOptions.send(.cameraEnabledChanged(true))
+            model.setCaptureStateForTesting(.ready(.recording, source))
+            model.captureMachine.send(.recordingFilePrepared(source, url))
+            await waitForCondition { first != nil }
+            model.showEditor(for: EditorSession(kind: .video, url: url))
+            if restart {
+                model.setCaptureStateForTesting(.ready(.recording, source))
+                model.captureMachine.send(.recordingFilePrepared(source, url))
+                await waitForCondition { second != nil }
+            }
+            first?.resume()
+            await waitForCondition { resumed }
+            XCTAssertEqual(cleanupCount, restart ? 0 : 1)
+            if restart {
+                model.cancelCapture()
+                second?.resume()
+                await waitForCondition { cleanupCount == 1 }
+            }
+        }
     }
 
     func testStoppingRecordingWithoutWrittenFileReleasesCaptureState() async throws {
@@ -1562,7 +1730,8 @@ final class AppModelStateTests: XCTestCase {
         model = AppModel(
             stopRecording: {
                 outputURL
-            }
+            },
+            registerCapturedMedia: registerTestCapture
         )
         model.installNativeWindowCommandHandler { command in
             handledCommands.append(command)
@@ -1635,7 +1804,8 @@ final class AppModelStateTests: XCTestCase {
             stopFacecamRecording: {
                 facecamURL
             },
-            runRecordingCountdown: { _ in }
+            runRecordingCountdown: { _ in },
+            registerCapturedMedia: registerTestCapture
         )
         let source = makeSource()
         model.includeCamera = true
@@ -2820,6 +2990,24 @@ private func makeDeleteProjectSummary(
         updatedAt: "2026-05-25T00:00:00Z",
         lastOpenedAt: "2026-05-25T00:00:00Z",
         missing: missing
+    )
+}
+
+// These capture tests exercise editor presentation with temporary media. Never
+// register that media with the running user's project or recent screenshot index.
+private func registerTestCapture(_ method: String, _ data: Data) throws -> ProjectSummary {
+    struct Capture: Decodable {
+        let path: String
+        let title: String
+        let sourceName: String
+    }
+    let capture = try JSONDecoder().decode(Capture.self, from: data)
+    let path = URL(fileURLWithPath: capture.path).deletingPathExtension().appendingPathExtension("openrecorder").path
+    return ProjectSummary(
+        id: path, title: capture.title, path: path,
+        recordingPath: method == "registerRecording" ? capture.path : nil,
+        screenshotPath: method == "registerScreenshot" ? capture.path : nil,
+        sourceName: capture.sourceName, createdAt: "1", updatedAt: "1", lastOpenedAt: "1", missing: false
     )
 }
 

@@ -211,15 +211,20 @@ enum TimelineAudioWaveformLoader {
     }
 
     static func loadWaveform(from url: URL, targetCount: Int = defaultSampleCount) async -> TimelineAudioWaveform {
-        guard targetCount > 0 else { return .none }
+        guard targetCount > 0, !Task.isCancelled else { return .none }
 
-        return await Task.detached(priority: .utility) {
+        let load = Task.detached(priority: .utility) { () -> TimelineAudioWaveform in
             do {
                 return try await readWaveform(from: url, targetCount: targetCount)
             } catch {
                 return .none
             }
-        }.value
+        }
+        return await withTaskCancellationHandler {
+            await load.value
+        } onCancel: {
+            load.cancel()
+        }
     }
 
     static func loadSamples(from url: URL, targetCount: Int = defaultSampleCount) async -> [Double] {
@@ -267,9 +272,11 @@ enum TimelineAudioWaveformLoader {
         var frameOffset = Int64(0)
 
         while reader.status == .reading {
-            guard let sampleBuffer = output.copyNextSampleBuffer() else {
-                continue
+            if Task.isCancelled {
+                reader.cancelReading()
+                return .none
             }
+            guard let sampleBuffer = output.copyNextSampleBuffer() else { break }
 
             let frameCount = CMSampleBufferGetNumSamples(sampleBuffer)
             let bufferFrameOffset = frameOffsetForSampleBuffer(

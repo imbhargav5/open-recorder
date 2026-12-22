@@ -41,7 +41,7 @@ struct BackgroundPickerView: View {
                 Spacer(minLength: 0)
 
                 StudioButton(hitTarget: .rounded(Theme.radiusSm)) {
-                    withAnimation(.snappy(duration: 0.28)) {
+                    withAnimation(Theme.modeTransition) {
                         selection = BackgroundPresets.default
                         activeKind = .wallpaper
                     }
@@ -112,13 +112,13 @@ struct BackgroundPickerView: View {
                 }
             }
             .padding(.bottom, 18)
-            .animation(.snappy(duration: 0.34), value: activeKind)
+            .animation(Theme.modeTransition, value: activeKind)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onChange(of: selection) { _, newValue in
             let incoming = newValue.presetKind
             if activeKind != incoming {
-                withAnimation(.snappy(duration: 0.34)) {
+                withAnimation(Theme.modeTransition) {
                     activeKind = incoming
                 }
             }
@@ -141,7 +141,7 @@ struct BackgroundPickerView: View {
                 customURL: url,
                 isVideo: isVideo
             )
-            withAnimation(.snappy(duration: 0.28)) {
+            withAnimation(Theme.modeTransition) {
                 selection = .wallpaper(customPreset)
                 activeKind = isVideo ? .video : .wallpaper
             }
@@ -149,7 +149,7 @@ struct BackgroundPickerView: View {
     }
 
     private func activate(_ kind: BackgroundStylePresetKind) {
-        withAnimation(.snappy(duration: 0.34)) {
+        withAnimation(Theme.modeTransition) {
             activeKind = kind
             switch kind {
             case .gradient:

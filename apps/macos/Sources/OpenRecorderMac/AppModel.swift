@@ -5,7 +5,7 @@ import OSLog
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct BackendSnapshot: Sendable {
+struct BackendSnapshot: Decodable, Sendable {
     var health: HealthPayload
     var paths: AppPaths
     var projects: [ProjectSummary]
@@ -87,6 +87,12 @@ final class AppModel: ObservableObject {
         set { sendAppShell(.sectionSelected(newValue)) }
     }
     @Published private(set) var captureState: CaptureState = .setup(.recording)
+    struct RecordingNotice {
+        let editorID: UUID?
+        let url: URL
+        let message: String
+    }
+    @Published var recordingNotice: RecordingNotice?
     var paths: AppPaths? {
         get { appShell.state.paths }
         set { sendAppShell(.pathsChanged(newValue)) }
@@ -212,6 +218,7 @@ final class AppModel: ObservableObject {
     private var activeFacecamStartedAt: Date?
     private var activeFacecamURL: URL?
     private var facecamPrewarmTask: Task<Void, Never>?
+    private var cameraSetupID: UUID?
     private var backendRefreshTask: Task<Bool, Never>?
     private var backendRefreshGeneration = 0
     private var projectMutationVersion = 0
@@ -263,7 +270,7 @@ final class AppModel: ObservableObject {
     private let areaSelectionPresenter: AreaSelectionPresenting
     private let screenshotCapture: @MainActor (CaptureSource, URL) throws -> Void
     private let startRecordingCapture: @MainActor (CaptureSource, URL, RecordingCaptureOptions) async throws -> Date
-    private let stopRecordingCapture: @MainActor () async throws -> URL
+    private let stopRecordingCapture: @MainActor () async throws -> SavedRecording
     private let rememberScreenshot: @Sendable (URL) throws -> Void
     private let trashProjectFile: @MainActor (URL) throws -> Void
     private let forgetProject: @Sendable (String) throws -> Void
@@ -341,8 +348,9 @@ final class AppModel: ObservableObject {
         self.startRecordingCapture = startRecordingCapture ?? { source, outputURL, options in
             try await capture.startRecording(source: source, outputURL: outputURL, options: options)
         }
-        self.stopRecordingCapture = stopRecording ?? {
-            try await capture.stopRecording()
+        self.stopRecordingCapture = {
+            if let stopRecording { return SavedRecording(url: try await stopRecording()) }
+            return try await capture.stopRecording()
         }
         self.prepareCameraPermission = prepareCameraPermission
         self.prepareFacecamRecording = prepareFacecamRecording
@@ -368,20 +376,7 @@ final class AppModel: ObservableObject {
             )
         }
         self.loadBackendSnapshot = loadBackendSnapshot ?? {
-            async let health: HealthPayload = Task.detached(priority: .userInitiated) {
-                try service.call("health", as: HealthPayload.self)
-            }.value
-            async let paths: AppPaths = Task.detached(priority: .userInitiated) {
-                try service.call("paths", as: AppPaths.self)
-            }.value
-            async let projects: [ProjectSummary] = Task.detached(priority: .userInitiated) {
-                try service.call("listProjects", as: [ProjectSummary].self)
-            }.value
-            return try await BackendSnapshot(
-                health: health,
-                paths: paths,
-                projects: projects
-            )
+            try service.call("backendSnapshot", as: BackendSnapshot.self)
         }
         self.registerImportedMedia = registerImportedMedia ?? { kind, path, editorStateData in
             let title = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
@@ -660,14 +655,14 @@ final class AppModel: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.refreshCaptureDevices()
+            Task { @MainActor in self?.refreshCaptureDevices() }
         }
         NotificationCenter.default.addObserver(
             forName: AVCaptureDevice.wasDisconnectedNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.refreshCaptureDevices()
+            Task { @MainActor in self?.refreshCaptureDevices() }
         }
     }
 
@@ -877,10 +872,8 @@ final class AppModel: ObservableObject {
 
     func bootstrap() {
         presentOnboardingIfNeeded()
-        Task {
-            await refreshSources()
-            refreshCaptureDevices()
-        }
+        refreshCaptureDevices()
+        Task { await refreshSources() }
         sendAppShell(.bootstrapRequested)
     }
 
@@ -1011,14 +1004,15 @@ final class AppModel: ObservableObject {
         appShell.settings.send(.serviceRefreshStarted)
 
         let loadBackendSnapshot = loadBackendSnapshot
+        let load = Task.detached(priority: .userInitiated) {
+            do {
+                return BackendLoadOutcome.success(try await loadBackendSnapshot())
+            } catch {
+                return BackendLoadOutcome.failure(error.localizedDescription)
+            }
+        }
         let task = Task { [weak self] in
-            let outcome = await Task.detached(priority: .userInitiated) {
-                do {
-                    return BackendLoadOutcome.success(try await loadBackendSnapshot())
-                } catch {
-                    return BackendLoadOutcome.failure(error.localizedDescription)
-                }
-            }.value
+            let outcome = await load.value
 
             guard !Task.isCancelled,
                   let self,
@@ -1668,9 +1662,20 @@ final class AppModel: ObservableObject {
     }
 
     private func runRecordingStartFlow(source selectedSource: CaptureSource, outputURL: URL) async {
+        var reachedCapture = false
+        let setupID = UUID()
         do {
             var options = pendingRecordingOptions ?? currentCaptureOptions
             pendingRecordingOptions = nil
+            cameraSetupID = options.includeCamera ? setupID : nil
+            defer {
+                // A camera can finish preparing after the editor replaced this
+                // countdown. Release it only if a new setup hasn't claimed it.
+                if cameraSetupID == setupID {
+                    cameraSetupID = nil
+                    if Task.isCancelled && !reachedCapture { cancelFacecam() }
+                }
+            }
             facecamLog.notice("runRecordingStartFlow: options.includeCamera=\(options.includeCamera, privacy: .public) deviceID=\(options.cameraDeviceID ?? "default", privacy: .public)")
 
             if !options.includeCamera, facecamRecorder.isPrepared || facecamRecorder.isRecording {
@@ -1687,6 +1692,7 @@ final class AppModel: ObservableObject {
                 do {
                     try await prepareFacecam(cameraDeviceID: options.cameraDeviceID)
                 } catch {
+                    try Task.checkCancellation()
                     facecamLog.error("prepareFacecam threw: \(error.localizedDescription, privacy: .public)")
                     captureOptions.send(.cameraDisabledForCaptureFailure)
                     // .cameraDisabledForCaptureFailure only flips the includeCamera flag —
@@ -1701,6 +1707,7 @@ final class AppModel: ObservableObject {
                 }
             }
 
+            try Task.checkCancellation()
             // The floating camera preview is useful while setting up a capture,
             // but it must be gone before the display stream starts. Some capture
             // paths cannot exclude an app-owned floating window, which would put
@@ -1708,7 +1715,7 @@ final class AppModel: ObservableObject {
             // track and produce two cameras in the finished recording.
             requestWindow(.closeCameraBubble)
             try await runRecordingCountdown(selectedSource)
-            guard !Task.isCancelled else { return }
+            try Task.checkCancellation()
 
             if !options.includeCamera, facecamRecorder.isPrepared || facecamRecorder.isRecording {
                 // Same guard as above, repeated post-countdown: whatever is turning the
@@ -1719,6 +1726,7 @@ final class AppModel: ObservableObject {
                 requestWindow(.closeCameraBubble)
             }
 
+            reachedCapture = true
             dispatch(.recordingStarting(selectedSource))
 
             activeFacecamURL = nil
@@ -1734,6 +1742,7 @@ final class AppModel: ObservableObject {
                     activeFacecamURL = url
                     facecamLog.notice("startFacecam succeeded, url=\(url.lastPathComponent, privacy: .public)")
                 } catch {
+                    try Task.checkCancellation()
                     facecamLog.error("startFacecam threw: \(error.localizedDescription, privacy: .public)")
                     captureOptions.send(.cameraDisabledForCaptureFailure)
                     cancelFacecam()
@@ -1747,6 +1756,7 @@ final class AppModel: ObservableObject {
                 }
             }
 
+            try Task.checkCancellation()
             cursorTelemetryRecorder.start(for: selectedSource)
             // Start audio feedback (click/keyboard sounds) if user has enabled them.
             let audioFeedback = CaptureAudioFeedback.shared
@@ -1781,24 +1791,24 @@ final class AppModel: ObservableObject {
             if shouldStopAfterStart {
                 stopRecording()
             }
-        } catch is CancellationError {
-            countdownOverlayController.dismiss()
-            if recordingPhase == .countingDown {
-                restoreRecordingSetup(source: selectedSource, message: "Recording canceled.")
-            }
         } catch {
+            // A canceled countdown may already have been superseded by another
+            // setup. Do not let its late completion tear down the new capture.
+            if Task.isCancelled && !reachedCapture { return }
+            CaptureAudioFeedback.shared.stopMonitoring()
+            cursorTelemetryRecorder.stop()
             cancelFacecam()
             if let partialURL = activeFacecamURL {
                 try? FileManager.default.removeItem(at: partialURL)
-            } else {
-                try? FileManager.default.removeItem(at: facecamOutputURL(for: outputURL))
             }
-            _ = cursorTelemetryRecorder.stop(videoURL: nil)
             activeScreenStartedAt = nil
             activeRecordingStartDate = nil
             activeFacecamStartedAt = nil
             activeFacecamURL = nil
-            restoreRecordingSetup(source: selectedSource, message: error.localizedDescription)
+            if !Task.isCancelled {
+                let message = error is CancellationError ? "Recording canceled." : error.localizedDescription
+                restoreRecordingSetup(source: selectedSource, message: message)
+            }
         }
     }
 
@@ -1835,16 +1845,30 @@ final class AppModel: ObservableObject {
         let editorSessionAtStop = appShell.state.lastEditorSession?.id
         do {
             let capturedFacecamSettings = resolveFacecamSettingsForRecording(source: source)
-            let outputURL = try await stopRecordingCapture()
-            let captureStopped = ProcessInfo.processInfo.systemUptime
+            // Stop input collection immediately. Finalizing the screen MP4 can
+            // take seconds and must not extend mouse, keyboard or camera capture.
             CaptureAudioFeedback.shared.stopMonitoring()
-            var stoppedFacecamURL: URL?
+            let telemetry = cursorTelemetryRecorder.stop()
+            async let stoppedCamera = stopFacecam()
+            let saved = try await stopRecordingCapture()
+            let outputURL = saved.url
+            let captureStopped = ProcessInfo.processInfo.systemUptime
+            async let savedTelemetry = telemetry?.save(to: CursorTelemetryRecorder.telemetryURL(for: outputURL))
+            var warnings = saved.warnings
+            var facecamURL: URL?
             do {
-                stoppedFacecamURL = try await stopFacecam()
+                facecamURL = try await stoppedCamera
             } catch {
                 facecamLog.error("stopFacecam threw: \(error.localizedDescription, privacy: .public)")
             }
-            let cursorTelemetryURL = cursorTelemetryRecorder.stop(videoURL: outputURL)
+            if facecamURL == nil, let expected = activeFacecamURL {
+                if await FacecamRecorder.isPlayableMovie(at: expected) {
+                    facecamURL = expected
+                } else {
+                    warnings.append("Camera video could not be attached. Check \(expected.lastPathComponent) in the recording folder.")
+                }
+            }
+            let cursorTelemetryURL = await savedTelemetry
             let telemetrySaved = ProcessInfo.processInfo.systemUptime
             if appShell.state.lastEditorSession?.id == editorSessionAtStop {
                 currentVideoURL = outputURL
@@ -1853,14 +1877,12 @@ final class AppModel: ObservableObject {
 
             if FileManager.default.fileExists(atPath: outputURL.path) {
                 let totalDuration = await videoDuration(for: outputURL)
-                let facecamURL = stoppedFacecamURL ?? activeFacecamURL
-                facecamLog.notice("runRecordingStopFlow: stoppedFacecamURL=\(stoppedFacecamURL?.lastPathComponent ?? "nil", privacy: .public) activeFacecamURL=\(self.activeFacecamURL?.lastPathComponent ?? "nil", privacy: .public) resolved=\(facecamURL?.lastPathComponent ?? "nil", privacy: .public)")
                 let cameraClips = (facecamURL != nil)
                     ? buildCameraClipsFromRecordingEvents(duration: totalDuration, fallback: capturedFacecamSettings)
                     : []
                 let timelineEdits = await initialTimelineEdits(
-                    videoURL: outputURL,
-                    cursorTelemetryURL: cursorTelemetryURL,
+                    duration: totalDuration,
+                    telemetry: cursorTelemetryURL == nil ? nil : telemetry,
                     facecamSettings: capturedFacecamSettings,
                     cameraClips: cameraClips
                 )
@@ -1899,26 +1921,29 @@ final class AppModel: ObservableObject {
                     ))
                     let presented = ProcessInfo.processInfo.systemUptime
                     performanceLog.notice("Stop-to-editor dispatch: \(presented - stopStart)s; capture stop: \(captureStopped - stopStart)s; facecam/telemetry: \(telemetrySaved - captureStopped)s; duration/zoom: \(analysisFinished - telemetrySaved)s; registration: \(registered - analysisFinished)s; presentation dispatch: \(presented - registered)s")
-                    if case .failed(let message) = summary {
-                        statusMessage = "Saved \(title), but the editable project could not be created: \(message)"
-                    } else {
-                        statusMessage = "Saved \(title)"
+                    if warnings.isEmpty {
+                        if case .failed(let message) = summary {
+                            statusMessage = "Saved \(title), but the editable project could not be created: \(message)"
+                        } else {
+                            statusMessage = "Saved \(title)"
+                        }
                     }
                 } else if case .stoppingRecording = captureState.phase {
                     dispatch(.recordingStopped(message: nil))
+                }
+                if !warnings.isEmpty {
+                    if case .failed(let failure) = summary {
+                        warnings.append("The editable project could not be created. \(failure)")
+                    }
+                    let message = warnings.joined(separator: "\n")
+                    recordingNotice = RecordingNotice(editorID: lastEditorSession?.id, url: outputURL, message: message)
+                    statusMessage = "Saved \(title). \(message)"
                 }
             } else {
                 dispatch(.recordingStopped(message: "Recording stopped before a file was written."))
             }
         } catch {
-            teleprompterOverlayController.dismiss()
-            CaptureAudioFeedback.shared.stopMonitoring()
-            _ = cursorTelemetryRecorder.stop(videoURL: nil)
-            if let source {
-                dispatch(.recordingFailed(source, message: error.localizedDescription))
-            } else {
-                dispatch(.recordingFailed(nil, message: error.localizedDescription))
-            }
+            dispatch(.recordingFailed(source, message: error.localizedDescription))
         }
         activeScreenStartedAt = nil
         activeRecordingStartDate = nil
@@ -2590,19 +2615,21 @@ final class AppModel: ObservableObject {
     }
 
     private func initialTimelineEdits(
-        videoURL: URL,
-        cursorTelemetryURL: URL?,
+        duration: Double,
+        telemetry: CursorTelemetryPayload?,
         facecamSettings: FacecamSettings? = nil,
         cameraClips: [TimelineCameraClip] = []
     ) async -> TimelineEditSnapshot {
-        let duration = await videoDuration(for: videoURL)
         var zooms: [TimelineZoomRegion] = []
-        if createZoomsAutomatically, let cursorTelemetryURL {
+        if createZoomsAutomatically, let telemetry {
             let preset = autoZoomAnimationPreset
             let maximumZoom = appShell.settings.state.autoZoomMaximumDepth
-            zooms = await AutoZoomGenerationService.generate(.init(telemetryURL: cursorTelemetryURL,
-                duration: duration, preset: preset, cameraSettings: facecamSettings,
-                maximumZoom: maximumZoom, cameraClips: cameraClips))
+            // The just-saved samples are already in memory. Reopening the sidecar
+            // for a long recording would decode the entire file a second time.
+            zooms = await Task.detached(priority: .userInitiated) {
+                AutoZoomGenerator.generate(from: telemetry, duration: duration, preset: preset,
+                    cameraSettings: facecamSettings, maximumZoom: maximumZoom, cameraClips: cameraClips)
+            }.value
         }
         return TimelineEditSnapshot(
             zoomRegions: zooms,
@@ -2656,7 +2683,7 @@ final class AppModel: ObservableObject {
 
         var resolvedAnchor: FacecamAnchor = .bottomRight
 
-        if let bubbleWindow = NSApp.windows.first(where: { $0.title == "Camera Preview" }) {
+        if let bubbleWindow = NSApp?.windows.first(where: { $0.title == "Camera Preview" }) {
             let windowFrame = bubbleWindow.frame
             let targetScreen: NSScreen = {
                 if let source,
@@ -2829,12 +2856,13 @@ final class AppModel: ObservableObject {
         captureDeviceRefreshTask?.cancel()
         captureOptions.send(.deviceRefreshStarted)
         let provider = captureDeviceProvider
+        // Discovery can overlap SwiftUI's first layout. Waiting for a main
+        // actor task to launch the worker serializes these two startup costs.
+        let discovery = Task.detached(priority: .userInitiated) {
+            (provider.devices(for: .audio), provider.devices(for: .video))
+        }
         let task = Task { [weak self] in
-            let devices = await Task.detached(priority: .userInitiated) {
-                let microphones = provider.devices(for: .audio)
-                let cameras = provider.devices(for: .video)
-                return (microphones, cameras)
-            }.value
+            let devices = await discovery.value
             guard !Task.isCancelled,
                   let self,
                   generation == self.captureDeviceRefreshGeneration else {
@@ -3039,13 +3067,18 @@ final class AppModel: ObservableObject {
     }
 
     private func prewarmSelectedFacecamIfNeeded() {
+        cameraSetupID = nil
         let options = currentCaptureOptions
         facecamPrewarmTask?.cancel()
         facecamPrewarmTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            guard await self.prepareCameraPermissionForFacecam() else { return }
+            guard let self, !Task.isCancelled,
+                  await self.prepareCameraPermissionForFacecam(), !Task.isCancelled else { return }
             do {
-                try await self.facecamRecorder.prepare(cameraDeviceID: options.cameraDeviceID)
+                if let prepare = self.prepareFacecamRecording {
+                    try await prepare(options.cameraDeviceID)
+                } else {
+                    try await self.facecamRecorder.prepare(cameraDeviceID: options.cameraDeviceID)
+                }
                 if !Task.isCancelled {
                     self.facecamPrewarmTask = nil
                     self.objectWillChange.send()
@@ -3070,6 +3103,7 @@ final class AppModel: ObservableObject {
             // recording through a session that may never have been fully wired up.
             await prewarmTask.value
         }
+        try Task.checkCancellation()
         if let prepareFacecamRecording {
             try await prepareFacecamRecording(cameraDeviceID)
         } else {
@@ -3092,6 +3126,7 @@ final class AppModel: ObservableObject {
     }
 
     private func cancelFacecam() {
+        cameraSetupID = nil
         if let cancelFacecamRecording {
             cancelFacecamRecording()
         } else {
