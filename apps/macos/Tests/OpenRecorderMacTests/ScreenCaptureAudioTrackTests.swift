@@ -5,6 +5,112 @@ import XCTest
 
 @MainActor
 final class ScreenCaptureAudioTrackTests: XCTestCase {
+    func testTemporaryBackupCleanupNeverRemovesOtherAudio() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let directory = root.appendingPathComponent("Audio Sources")
+        let backup = try ScreenCaptureAudioTrack(directory: directory, name: "system", outputType: .audio, recoveryOnly: true)
+        try Data().write(to: backup.audioURL)
+        backup.discardTemporaryBackup()
+        XCTAssertFalse(files.fileExists(atPath: directory.path))
+
+        let shared = try ScreenCaptureAudioTrack(directory: directory, name: "system", outputType: .audio, recoveryOnly: true)
+        let microphone = try ScreenCaptureAudioTrack(directory: directory, name: "microphone", outputType: .microphone)
+        try Data("retained".utf8).write(to: microphone.audioURL)
+        shared.discardTemporaryBackup()
+        microphone.discardTemporaryBackup()
+        XCTAssertEqual(try Data(contentsOf: microphone.audioURL), Data("retained".utf8))
+        try files.removeItem(at: microphone.audioURL)
+        let existing = try ScreenCaptureAudioTrack(directory: directory, name: "system", outputType: .audio, recoveryOnly: true)
+        existing.discardTemporaryBackup()
+        XCTAssertTrue(files.fileExists(atPath: directory.path))
+    }
+
+    func testSystemAudioBackupRestoresDecodedTailBeyondBothPictures() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let recorder = try ScreenCaptureAudioTrack(
+            directory: directory, name: "system", outputType: .audio, recoveryOnly: true
+        )
+        let format = try XCTUnwrap(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: false
+        ))
+        let pcm = try makeTone(format: format, frameCount: 4800)
+        let start = CMClockGetTime(CMClockGetHostTimeClock()).seconds - 3
+        for packet in 0..<30 {
+            let buffer = try sample(pcm: pcm, start: start + Double(packet) / 10)
+            recorder.sampleQueue.sync { recorder.append(buffer) }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        await recorder.finish()
+        let backupAudio = try await recorder.result()
+        XCTAssertEqual(backupAudio.url.pathExtension, "m4a")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recorder.reportURL.path))
+
+        let source = try await AudioSynchronizationTests.makeMovie(in: directory)
+        let url = directory.appendingPathComponent("native.mp4")
+        let early = try XCTUnwrap(AVAssetExportSession(asset: source, presetName: AVAssetExportPresetPassthrough))
+        early.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: 1, preferredTimescale: 600))
+        try await early.export(to: url, as: .mp4)
+        let backup = directory.appendingPathComponent("backup.mp4")
+        let picture = AVURLAsset(url: directory.appendingPathComponent("video.mov"))
+        let export = try XCTUnwrap(AVAssetExportSession(asset: picture, presetName: AVAssetExportPresetPassthrough))
+        try await export.export(to: backup, as: .mp4)
+        let warnings = try await NativeScreenRecorder.finalizeVideo(
+            at: url, backup: backup, sources: [backupAudio], needsSystemAudio: true, startedAt: backupAudio.startedAt
+        )
+        XCTAssertTrue(warnings.isEmpty, warnings.description)
+        try verifyRecoveredTone(at: url)
+        let saved = AVURLAsset(url: url)
+        let videoTracks = try await saved.loadTracks(withMediaType: .video)
+        let video = try XCTUnwrap(videoTracks.first)
+        let end = try await video.load(.timeRange).end.seconds
+        XCTAssertGreaterThanOrEqual(end, 1.99)
+        let duration = try await saved.load(.duration)
+        XCTAssertEqual(duration.seconds, 3, accuracy: 0.05)
+
+        // Simulate a file containing all three seconds of audio but just
+        // the first second of picture, with no remaining independent audio.
+        let combined = AVMutableComposition()
+        let originalTracks = try await picture.loadTracks(withMediaType: .video)
+        let audio = AVURLAsset(url: backupAudio.url)
+        let audioTracks = try await audio.loadTracks(withMediaType: .audio)
+        for track in [try XCTUnwrap(originalTracks.first), try XCTUnwrap(audioTracks.first)] {
+            let target = try XCTUnwrap(combined.addMutableTrack(withMediaType: track.mediaType,
+                                                               preferredTrackID: kCMPersistentTrackID_Invalid))
+            var range = try await track.load(.timeRange)
+            if track.mediaType == .video { range.duration = CMTime(seconds: 1, preferredTimescale: 600) }
+            try target.insertTimeRange(range, of: track, at: .zero)
+        }
+        let longAudio = directory.appendingPathComponent("long-audio.mp4")
+        let save = try XCTUnwrap(AVAssetExportSession(asset: combined, presetName: AVAssetExportPresetPassthrough))
+        try await save.export(to: longAudio, as: .mp4)
+        let second = try XCTUnwrap(AVAssetExportSession(asset: picture, presetName: AVAssetExportPresetPassthrough))
+        try await second.export(to: backup, as: .mp4)
+        let messages = try await NativeScreenRecorder.finalizeVideo(
+            at: longAudio, backup: backup, sources: [], needsSystemAudio: true, startedAt: backupAudio.startedAt
+        )
+        XCTAssertTrue(messages.isEmpty, messages.description)
+        try verifyRecoveredTone(at: longAudio)
+    }
+
+    private func verifyRecoveredTone(at url: URL) throws {
+        let file = try AVAudioFile(forReading: url)
+        let rate = file.processingFormat.sampleRate
+        let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4800))
+        for time in [0.5, 1.5, 2.5] {
+            file.framePosition = AVAudioFramePosition(rate * time)
+            try file.read(into: pcm)
+            XCTAssertEqual(pcm.frameLength, 4800)
+            let samples = try XCTUnwrap(pcm.floatChannelData)[0]
+            let signal = (0..<Int(pcm.frameLength)).reduce(0.0) { sum, index in
+                sum + Double(samples[index]) * sin(Double(index) * 2 * .pi * 440 / rate)
+            }
+            XCTAssertGreaterThan(abs(signal) / 2400, 0.12, "Expected the 440 Hz tone at \(time)s")
+        }
+    }
+
     func testThreeMinuteIntegerMicrophoneCaptureKeepsEveryFrame() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

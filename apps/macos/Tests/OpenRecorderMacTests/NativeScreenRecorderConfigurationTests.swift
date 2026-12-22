@@ -1,10 +1,26 @@
 import CoreGraphics
+import CoreVideo
 import XCTest
 @preconcurrency import ScreenCaptureKit
 @testable import OpenRecorderMac
 
 @MainActor
 final class NativeScreenRecorderConfigurationTests: XCTestCase {
+    func testRecoveryOnlySubscribesToRequestedAudioSources() {
+        for microphone in [false, true] {
+            for system in [false, true] {
+                let options = RecordingCaptureOptions(
+                    includeMicrophone: microphone, microphoneDeviceID: nil, includeSystemAudio: system,
+                    includeCamera: false, cameraDeviceID: nil, showCursor: true, showClicks: false
+                )
+                let outputs = NativeScreenRecorder.audioOutputs(for: options)
+                XCTAssertEqual(outputs.contains(.microphone), microphone)
+                XCTAssertEqual(outputs.contains(.audio), system)
+                XCTAssertEqual(outputs.count, (microphone ? 1 : 0) + (system ? 1 : 0))
+            }
+        }
+    }
+
     func testStreamConfigurationRoundsOddVideoDimensionsUpToEvenValues() {
         let configuration = NativeScreenRecorder.makeStreamConfiguration(
             width: 873,
@@ -52,6 +68,8 @@ final class NativeScreenRecorderConfigurationTests: XCTestCase {
         XCTAssertFalse(configuration.excludesCurrentProcessAudio)
         XCTAssertFalse(configuration.showsCursor)
         XCTAssertFalse(configuration.showMouseClicks)
+        XCTAssertEqual(configuration.pixelFormat, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        XCTAssertEqual(configuration.colorMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         XCTAssertEqual(configuration.sourceRect, .zero)
     }
 
@@ -99,6 +117,7 @@ final class NativeScreenRecorderConfigurationTests: XCTestCase {
         XCTAssertNil(configuration.microphoneCaptureDeviceID)
         XCTAssertFalse(configuration.showsCursor)
         XCTAssertTrue(configuration.showMouseClicks)
+        XCTAssertEqual(configuration.pixelFormat, kCVPixelFormatType_32BGRA)
         XCTAssertEqual(configuration.sourceRect, CGRect(x: 20, y: 30, width: 640, height: 360))
     }
 

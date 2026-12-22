@@ -16,7 +16,17 @@ struct CursorTelemetryClick: Codable, Equatable {
     var clickCount: Int
 }
 
-struct CursorTelemetryPayload: Codable, Equatable {
+struct CursorTelemetryPayload: Codable, Equatable, Sendable {
+    @concurrent
+    func save(to url: URL) async -> URL? {
+        do {
+            try JSONEncoder().encode(self).write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
     var width: Int
     var height: Int
     var samples: [CursorTelemetrySample]
@@ -232,7 +242,7 @@ final class CursorTelemetryRecorder {
     }
 
     func start(for source: CaptureSource?) {
-        stop(videoURL: nil)
+        stop()
 
         bounds = captureBounds(for: source)
         startedAt = Date()
@@ -272,39 +282,22 @@ final class CursorTelemetryRecorder {
     }
 
     @discardableResult
-    func stop(videoURL: URL?) -> URL? {
+    func stop() -> CursorTelemetryPayload? {
         timer?.invalidate()
         timer = nil
         removeClickMonitors()
-
-        guard let videoURL else {
+        guard startedAt != nil else { return nil }
+        defer {
             samples = []
             clicks = []
             startedAt = nil
-            return nil
         }
-
-        let telemetryURL = Self.telemetryURL(for: videoURL)
-        let payload = CursorTelemetryPayload(
+        return CursorTelemetryPayload(
             width: max(Int(bounds.width.rounded()), 1),
             height: max(Int(bounds.height.rounded()), 1),
             samples: samples,
             clicks: clicks
         )
-
-        do {
-            let data = try JSONEncoder.prettyPrinted.encode(payload)
-            try data.write(to: telemetryURL, options: .atomic)
-            samples = []
-            clicks = []
-            startedAt = nil
-            return telemetryURL
-        } catch {
-            samples = []
-            clicks = []
-            startedAt = nil
-            return nil
-        }
     }
 
     private func sample() {
@@ -381,14 +374,6 @@ final class CursorTelemetryRecorder {
         }
 
         return NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1, height: 1)
-    }
-}
-
-private extension JSONEncoder {
-    static var prettyPrinted: JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return encoder
     }
 }
 

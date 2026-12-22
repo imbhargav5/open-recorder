@@ -87,13 +87,18 @@ struct WallpaperPreset: Identifiable, Equatable, Hashable, Codable {
         if isVideo, let videoURL = OpenRecorderResources.url(forResource: fullAssetName, withExtension: "mp4", subdirectory: "Wallpapers") {
             return videoURL
         }
-        return OpenRecorderResources.url(forResource: fullAssetName, withExtension: "jpg", subdirectory: "Wallpapers")
+        return bundledImageURL
+    }
+
+    private var bundledImageURL: URL? {
+        OpenRecorderResources.url(forResource: fullAssetName, withExtension: "heic", subdirectory: "Wallpapers")
+            ?? OpenRecorderResources.url(forResource: fullAssetName, withExtension: "jpg", subdirectory: "Wallpapers")
     }
 
     var thumbURL: URL? {
         if let customURL { return customURL }
         return OpenRecorderResources.url(forResource: thumbAssetName, withExtension: "jpg", subdirectory: "Wallpapers/thumbs")
-            ?? OpenRecorderResources.url(forResource: thumbAssetName, withExtension: "jpg", subdirectory: "Wallpapers")
+            ?? bundledImageURL
     }
 }
 

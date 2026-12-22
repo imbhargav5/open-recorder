@@ -165,6 +165,9 @@ if ! binary_has_rpath "$macos_dir/OpenRecorderMac" "$frameworks_rpath"; then
 	fi
 	install_name_tool -add_rpath "$frameworks_rpath" "$macos_dir/OpenRecorderMac"
 fi
+# Strip local symbols only from the copies that will be signed. SwiftPM keeps
+# the unstripped executable and matching dSYM in its build directory.
+strip -x "$macos_dir/OpenRecorderMac" "$macos_dir/open-recorder-service" "$macos_dir/whisper-cli"
 python3 "$repo_root/scripts/verify-macos-build.py" "$bundle_dir" --configuration "$build_configuration" --revision "$source_revision" --architecture "$(uname -m)" --swift-bin-path "$swift_bin_path" --rust-bin-path "$rust_target_dir/$build_configuration" --version "$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$info_plist")"
 find "$bundle_dir" \( -name '._*' -o -name '.__CodeSignature' \) -delete
 if [[ "$app_variant" == "development" ]]; then
