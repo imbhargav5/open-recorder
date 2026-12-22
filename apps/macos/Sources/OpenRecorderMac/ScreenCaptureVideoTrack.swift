@@ -2,14 +2,16 @@
 @preconcurrency import ScreenCaptureKit
 import Foundation
 
-/// Owns the video writer instead of relying on SCRecordingOutput, which can
-/// finalize early while ScreenCaptureKit continues delivering audio samples.
+/// A recovery track for early SCRecordingOutput finalization. All writer
+/// state is confined to sampleQueue, including the stop barrier.
 final class ScreenCaptureVideoTrack: NSObject, SCStreamOutput, @unchecked Sendable {
     let sampleQueue = DispatchQueue(label: "dev.openrecorder.native-video-track")
     private let url: URL
     private var writer: AVAssetWriter?
     private var input: AVAssetWriterInput?
-    private var firstTime: CMTime?
+    private let firstFrame = CaptureSignal<Date>()
+    private let finished = CaptureSignal<Void>()
+    private var hasFrame = false
     private var closed = false
     private var failure: Error?
 
@@ -20,16 +22,16 @@ final class ScreenCaptureVideoTrack: NSObject, SCStreamOutput, @unchecked Sendab
               buffer.isValid, CMSampleBufferDataIsReady(buffer),
               let attachments = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let status = attachments.first?[.status] as? Int, SCFrameStatus(rawValue: status) == .complete else { return }
-        append(buffer)
+        append(buffer, clock: stream.synchronizationClock ?? CMClockGetHostTimeClock())
     }
 
-    private func append(_ buffer: CMSampleBuffer) {
+    // Called on sampleQueue, including by synthetic capture tests.
+    func append(_ buffer: CMSampleBuffer, clock: CMClock = CMClockGetHostTimeClock()) {
         guard !closed, failure == nil else { return }
         do {
             let timestamp = buffer.presentationTimeStamp
             guard timestamp.isNumeric, let format = CMSampleBufferGetFormatDescription(buffer) else { return }
             if writer == nil {
-                try? FileManager.default.removeItem(at: url)
                 let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
                 let dimensions = CMVideoFormatDescriptionGetDimensions(format)
                 let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
@@ -46,24 +48,44 @@ final class ScreenCaptureVideoTrack: NSObject, SCStreamOutput, @unchecked Sendab
             }
             guard input?.isReadyForMoreMediaData == true else { return }
             guard input?.append(buffer) == true else { throw writer?.error ?? NSError(domain: "OpenRecorderVideo", code: 3) }
-            if firstTime == nil { firstTime = timestamp }
-        } catch { failure = error }
+            if !hasFrame {
+                hasFrame = true
+                firstFrame.resolve(.success(CaptureMediaClock.date(for: timestamp, clock: clock) ?? Date()))
+            }
+        } catch {
+            failure = error
+            firstFrame.resolve(.failure(error))
+        }
     }
 
-    func waitForFirstFrame() async throws {
-        for _ in 0..<300 {
-            if let failure { throw failure }
-            if firstTime != nil { return }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        throw NSError(domain: "OpenRecorderVideo", code: 4, userInfo: [NSLocalizedDescriptionKey: "Screen video did not start."])
+    func waitForFirstFrame() async throws -> Date {
+        try await firstFrame.wait(timeout: .seconds(3), failure: NativeScreenRecorderError.noVideo)
     }
 
     func finish() async throws {
-        closed = true
-        guard let writer, writer.status == .writing else { if let failure { throw failure }; return }
-        input?.markAsFinished()
-        await withCheckedContinuation { continuation in writer.finishWriting { continuation.resume() } }
-        if writer.status != .completed { throw writer.error ?? NSError(domain: "OpenRecorderVideo", code: 5) }
+        sampleQueue.async {
+            guard !self.closed else { return }
+            self.closed = true
+            guard let writer = self.writer, writer.status == .writing, self.hasFrame else {
+                let error = self.failure ?? self.writer?.error ?? NativeScreenRecorderError.noVideo
+                if self.writer?.status == .writing { self.writer?.cancelWriting() }
+                self.firstFrame.resolve(.failure(error))
+                self.finished.resolve(.failure(error))
+                return
+            }
+            self.input?.markAsFinished()
+            writer.finishWriting {
+                self.sampleQueue.async {
+                    if let failure = self.failure ?? self.writer?.error {
+                        self.finished.resolve(.failure(failure))
+                    } else if self.writer?.status == .completed {
+                        self.finished.resolve(.success(()))
+                    } else {
+                        self.finished.resolve(.failure(NativeScreenRecorderError.noVideo))
+                    }
+                }
+            }
+        }
+        try await finished.wait(timeout: .seconds(30), failure: NativeScreenRecorderError.finishTimedOut)
     }
 }

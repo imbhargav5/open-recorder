@@ -11,8 +11,13 @@ struct ProjectsStudioView: View {
     @State private var selectedProjectID: ProjectSummary.ID?
     @State private var searchText = ""
     @State private var sortOrder = [ProjectLibraryComparator(field: .lastOpened, order: .reverse)]
+    @State private var library = ProjectLibraryQuery.Cache()
 
     var body: some View {
+        let selectedProjects = library.projects(
+            from: model.projects, tab: selectedTab, searchText: searchText, sortOrder: sortOrder
+        )
+        let recordingCount = library.recordingCount
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 HStack(alignment: .bottom) {
@@ -56,53 +61,30 @@ struct ProjectsStudioView: View {
 
                 ProjectLibraryTabBar(
                     selection: $selectedTab,
-                    recordingCount: recordingProjects.count,
-                    screenshotCount: screenshotProjects.count
+                    recordingCount: recordingCount,
+                    screenshotCount: model.projects.count - recordingCount
                 )
 
+                let screenshots = selectedTab == .screenshots
                 HStack(spacing: 16) {
-                    switch selectedTab {
-                    case .screenRecordings:
-                        ProjectActionCard(
-                            title: "Open project",
-                            symbolName: "plus",
-                            description: "Load an Open Recorder editing session.",
-                            buttonTitle: "Choose file",
-                            style: .primary
-                        ) {
-                            model.openProjectFile()
-                        }
-                        ProjectActionCard(
-                            title: "Recordings folder",
-                            symbolName: "folder",
-                            description: "Jump to saved recordings and exports.",
-                            buttonTitle: "Browse recordings",
-                            style: .secondary
-                        ) {
-                            if let path = model.paths?.recordingsDir {
-                                model.openPath(path)
-                            }
-                        }
-                    case .screenshots:
-                        ProjectActionCard(
-                            title: "Open project",
-                            symbolName: "plus",
-                            description: "Load a saved screenshot project.",
-                            buttonTitle: "Choose file",
-                            style: .primary
-                        ) {
-                            model.openProjectFile()
-                        }
-                        ProjectActionCard(
-                            title: "Screenshots folder",
-                            symbolName: "photo.on.rectangle",
-                            description: "Jump to captured screenshot images.",
-                            buttonTitle: "Browse screenshots",
-                            style: .secondary
-                        ) {
-                            if let path = model.paths?.screenshotsDir {
-                                model.openPath(path)
-                            }
+                    ProjectActionCard(
+                        title: "Open project",
+                        symbolName: "plus",
+                        description: screenshots ? "Load a saved screenshot project." : "Load an Open Recorder editing session.",
+                        buttonTitle: "Choose file",
+                        style: .primary
+                    ) {
+                        model.openProjectFile()
+                    }
+                    ProjectActionCard(
+                        title: screenshots ? "Screenshots folder" : "Recordings folder",
+                        symbolName: screenshots ? "photo.on.rectangle" : "folder",
+                        description: screenshots ? "Jump to captured screenshot images." : "Jump to saved recordings and exports.",
+                        buttonTitle: screenshots ? "Browse screenshots" : "Browse recordings",
+                        style: .secondary
+                    ) {
+                        if let path = screenshots ? model.paths?.screenshotsDir : model.paths?.recordingsDir {
+                            model.openPath(path)
                         }
                     }
                 }
@@ -146,7 +128,11 @@ struct ProjectsStudioView: View {
                     } else if selectedProjects.isEmpty {
                         EmptyProjectsPanel(tab: selectedTab)
                     } else {
-                        projectTable
+                        ProjectLibraryTable(
+                            projects: selectedProjects, selection: $selectedProjectID, sortOrder: $sortOrder,
+                            open: { model.openProject($0) }, requestDelete: { projectPendingDeletion = $0 }
+                        )
+                        .frame(height: min(max(CGFloat(selectedProjects.count * 34 + 44), 240), 480))
                     }
                 }
             }
@@ -157,7 +143,7 @@ struct ProjectsStudioView: View {
         .background(Theme.appBgMuted)
         .searchable(text: $searchText, prompt: "Search projects")
         .onChange(of: selectedTab) {
-            selectedProjectID = nil
+            if selectedProjectID != nil { selectedProjectID = nil }
         }
         .onChange(of: searchText) {
             if let selectedProjectID,
@@ -182,111 +168,6 @@ struct ProjectsStudioView: View {
         } message: {
             Text("This moves the .openrecorder project file to Trash. The recording or screenshot media file will not be deleted.")
         }
-    }
-
-    private var recordingProjects: [ProjectSummary] {
-        model.projects.filter { $0.mediaKind == .video }
-    }
-
-    private var screenshotProjects: [ProjectSummary] {
-        model.projects.filter { $0.mediaKind == .screenshot }
-    }
-
-    private var selectedProjects: [ProjectSummary] {
-        ProjectLibraryQuery.projects(
-            from: model.projects,
-            tab: selectedTab,
-            searchText: searchText,
-            sortOrder: sortOrder
-        )
-    }
-
-    @ViewBuilder
-    private var projectTable: some View {
-        Table(selectedProjects, selection: $selectedProjectID, sortOrder: $sortOrder) {
-            TableColumn("Project", sortUsing: ProjectLibraryComparator(field: .title)) { project in
-                HStack(spacing: 8) {
-                    Image(systemName: project.mediaKind.titleIconSystemName)
-                        .foregroundStyle(Theme.accent)
-                        .accessibilityHidden(true)
-                    Text(project.title)
-                        .lineLimit(1)
-                    if let availabilityLabel = project.libraryAvailabilityLabel {
-                        Text(availabilityLabel)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.red)
-                    }
-                }
-                .accessibilityElement(children: .combine)
-            }
-            .width(min: 180, ideal: 260)
-
-            TableColumn("Source", sortUsing: ProjectLibraryComparator(field: .source)) { project in
-                Text(projectSourceDisplayName(project))
-                    .lineLimit(1)
-            }
-            .width(min: 140, ideal: 220)
-
-            TableColumn("Last opened", sortUsing: ProjectLibraryComparator(field: .lastOpened)) { project in
-                Text(formattedProjectDate(project.lastOpenedAt))
-                    .lineLimit(1)
-            }
-            .width(min: 130, ideal: 160)
-
-            TableColumn("Project file", sortUsing: ProjectLibraryComparator(field: .path)) { project in
-                Text(project.path)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .foregroundStyle(.secondary)
-            }
-            .width(min: 170, ideal: 260)
-        }
-        .frame(height: min(max(CGFloat(selectedProjects.count * 34 + 44), 240), 480))
-        .contextMenu(forSelectionType: ProjectSummary.ID.self) { selection in
-            if let project = onlyProject(in: selection) {
-                Button {
-                    open(project)
-                } label: {
-                    Label("Open", systemImage: "folder")
-                }
-                .disabled(!project.isOpenableFromLibrary)
-
-                Divider()
-
-                Button(role: .destructive) {
-                    projectPendingDeletion = project
-                } label: {
-                    Label("Delete", systemImage: "trash")
-                }
-            }
-        } primaryAction: { selection in
-            guard let project = onlyProject(in: selection) else { return }
-            open(project)
-        }
-        .onKeyPress(.return) {
-            guard let project = selectedProject, project.isOpenableFromLibrary else { return .ignored }
-            open(project)
-            return .handled
-        }
-        .onDeleteCommand {
-            guard let project = selectedProject else { return }
-            projectPendingDeletion = project
-        }
-    }
-
-    private func onlyProject(in selection: Set<ProjectSummary.ID>) -> ProjectSummary? {
-        guard selection.count == 1, let id = selection.first else { return nil }
-        return model.projects.first { $0.id == id }
-    }
-
-    private var selectedProject: ProjectSummary? {
-        guard let selectedProjectID else { return nil }
-        return model.projects.first { $0.id == selectedProjectID }
-    }
-
-    private func open(_ project: ProjectSummary) {
-        guard project.isOpenableFromLibrary else { return }
-        model.openProject(project)
     }
 
     private var isRefreshing: Bool {
@@ -603,12 +484,15 @@ private struct ProjectLibraryFailureBanner: View {
 }
 
 
-func formattedProjectDate(_ value: String) -> String {
-    guard let date = projectDate(value) else { return "Unknown" }
-
+private let projectDateFormatter: DateFormatter = {
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: "en_US_POSIX")
     formatter.calendar = Calendar(identifier: .gregorian)
     formatter.dateFormat = "MMM d, h:mm a"
-    return formatter.string(from: date)
+    return formatter
+}()
+
+func formattedProjectDate(_ value: String) -> String {
+    guard let date = projectDate(value) else { return "Unknown" }
+    return projectDateFormatter.string(from: date)
 }

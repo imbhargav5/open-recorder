@@ -98,10 +98,9 @@ final class CaptureDriver {
             case .runRecordingStart(let source, let outputURL):
                 recordingStartTask?.cancel()
                 recordingStartTask = Task { [weak self] in
+                    guard !Task.isCancelled else { return }
                     await self?.effectHandlers.runRecordingStart(source, outputURL)
-                    await MainActor.run {
-                        self?.recordingStartTask = nil
-                    }
+                    if !Task.isCancelled { self?.recordingStartTask = nil }
                 }
             case .stopRecording(let source):
                 Task { [weak self] in
@@ -110,10 +109,9 @@ final class CaptureDriver {
             case .runScreenshotCapture(let source):
                 screenshotCaptureTask?.cancel()
                 screenshotCaptureTask = Task { [weak self] in
+                    guard !Task.isCancelled else { return }
                     await self?.effectHandlers.runScreenshotCapture(source)
-                    await MainActor.run {
-                        self?.screenshotCaptureTask = nil
-                    }
+                    if !Task.isCancelled { self?.screenshotCaptureTask = nil }
                 }
             }
         }
