@@ -258,6 +258,7 @@ To create any missing default storage directories and print their paths, run the
 | Purpose | Methods |
 | --- | --- |
 | Inspect the service and storage | `health`, `paths` |
+| Load health, paths, and the project list together on startup | `backendSnapshot` |
 | Prepare and register captures | `prepareRecordingFile`, `registerRecording`, `registerScreenshot` |
 | Manage the project library | `saveProject`, `updateProject`, `listProjects`, `loadProject`, `forgetProject` |
 | Track recent screenshots | `rememberScreenshot`, `listScreenshots` |

@@ -17,7 +17,7 @@ struct ProjectLibraryComparator: SortComparator, Equatable, Sendable {
 
     func compare(_ lhs: ProjectSummary, _ rhs: ProjectSummary) -> ComparisonResult {
         if field == .lastOpened {
-            return compareDates(lhs.lastOpenedAt, rhs.lastOpenedAt)
+            return compareDates(projectDate(lhs.lastOpenedAt), projectDate(rhs.lastOpenedAt))
         }
 
         let result: ComparisonResult
@@ -48,8 +48,8 @@ struct ProjectLibraryComparator: SortComparator, Equatable, Sendable {
         lhs.localizedCaseInsensitiveCompare(rhs)
     }
 
-    private func compareDates(_ lhs: String, _ rhs: String) -> ComparisonResult {
-        switch (projectDate(lhs), projectDate(rhs)) {
+    fileprivate func compareDates(_ lhs: Date?, _ rhs: Date?) -> ComparisonResult {
+        switch (lhs, rhs) {
         case let (left?, right?):
             let result: ComparisonResult
             if left < right {
@@ -74,6 +74,35 @@ struct ProjectLibraryComparator: SortComparator, Equatable, Sendable {
 }
 
 enum ProjectLibraryQuery {
+    /// A view needs at most two result lists. Reuse them while the user
+    /// switches tabs, then invalidate both when any input to the query changes.
+    @MainActor
+    final class Cache {
+        private var library: [ProjectSummary] = []
+        private var query = ""
+        private var order: [ProjectLibraryComparator] = []
+        private var results: [ProjectLibraryTab: [ProjectSummary]] = [:]
+        private(set) var recordingCount = 0
+
+        func projects(from projects: [ProjectSummary], tab: ProjectLibraryTab, searchText: String,
+                      sortOrder: [ProjectLibraryComparator]) -> [ProjectSummary] {
+            let changed = library != projects
+            if changed || query != searchText || order != sortOrder {
+                if changed {
+                    library = projects
+                    recordingCount = projects.count { $0.mediaKind == .video }
+                }
+                query = searchText
+                order = sortOrder
+                results.removeAll(keepingCapacity: true)
+            }
+            if let rows = results[tab] { return rows }
+            let rows = ProjectLibraryQuery.projects(from: projects, tab: tab, searchText: searchText, sortOrder: sortOrder)
+            results[tab] = rows
+            return rows
+        }
+    }
+
     static func projects(
         from projects: [ProjectSummary],
         tab: ProjectLibraryTab,
@@ -97,6 +126,13 @@ enum ProjectLibraryQuery {
         let comparators = sortOrder.isEmpty
             ? [ProjectLibraryComparator(field: .lastOpened, order: .reverse)]
             : sortOrder
+        // Sort small indices rather than copying every project on every swap.
+        // Both the numeric and legacy ISO timestamps are parsed only once.
+        if comparators.count == 1, let comparator = comparators.first, comparator.field == .lastOpened {
+            let dates = filtered.map { projectDate($0.lastOpenedAt) }
+            return filtered.indices.sorted { comparator.compareDates(dates[$0], dates[$1]) == .orderedAscending }
+                .map { filtered[$0] }
+        }
         return filtered.sorted(using: comparators)
     }
 
@@ -175,6 +211,7 @@ func projectDate(_ value: String) -> Date? {
     if let seconds = TimeInterval(value), seconds.isFinite {
         return Date(timeIntervalSince1970: seconds)
     }
+    if let date = try? Date(value, strategy: .iso8601) { return date }
     return ISO8601DateFormatter().date(from: value)
 }
 
