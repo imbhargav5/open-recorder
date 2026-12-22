@@ -9,18 +9,19 @@ final class ScreenCaptureAudioMuxerTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let source = try await AudioSynchronizationTests.makeMovie(in: directory)
-        let videoURL = directory.appendingPathComponent("captured.mp4")
+        let capturedURL = directory.appendingPathComponent("captured.mp4")
+        let videoURL = directory.appendingPathComponent("saved.mp4")
         let initial = try XCTUnwrap(AVAssetExportSession(asset: source, presetName: AVAssetExportPresetPassthrough))
-        try await initial.export(to: videoURL, as: .mp4)
+        try await initial.export(to: capturedURL, as: .mp4)
         let mic = directory.appendingPathComponent("microphone.caf")
         let system = directory.appendingPathComponent("system.caf")
         try writeSource(mic, rate: 44_100, frequency: 440, amplitude: 0.2, pulse: true)
         try writeSource(system, rate: 48_000, frequency: 880, amplitude: 0.1, pulse: false)
         let origin = Date(timeIntervalSince1970: 100)
-        try await ScreenCaptureAudioMuxer.replaceAudio(in: videoURL, sources: [
+        try await ScreenCaptureAudioMuxer.export(videoURL: capturedURL, sources: [
             .init(url: mic, startedAt: origin.addingTimeInterval(0.2)),
             .init(url: system, startedAt: origin)
-        ], videoStartedAt: origin)
+        ], videoStartedAt: origin, to: videoURL)
         let result = AVURLAsset(url: videoURL)
         let duration = try await result.load(.duration)
         XCTAssertEqual(duration.seconds, 2, accuracy: 0.025)

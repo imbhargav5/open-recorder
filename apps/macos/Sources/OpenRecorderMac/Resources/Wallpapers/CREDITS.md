@@ -7,17 +7,17 @@ no attribution required). Credited here as good practice.
 ## Photos
 
 - `aurora-lights.jpg` — Oliver Schröder — https://www.pexels.com/photo/nordlichter-28237726/
-- `ocean-waves.jpg` — Jess Loiterton — https://www.pexels.com/photo/blue-and-white-sea-foam-7502481/
+- `ocean-waves.heic` — Jess Loiterton — https://www.pexels.com/photo/blue-and-white-sea-foam-7502481/
 - `starry-night.jpg` — Kai Pilger — https://www.pexels.com/photo/cluster-of-stars-1341279/
-- `autumn-forest.jpg` — Dominik Gawlik — https://www.pexels.com/photo/dirt-road-in-autumn-23915520/
-- `desert-dunes.jpg` — Stephen Leonardi — https://www.pexels.com/photo/majestic-sand-dunes-in-golden-evening-light-28638835/
-- `tropical-beach.jpg` — Matheus Bertelli — https://www.pexels.com/photo/sunset-over-sea-near-shore-12446345/
-- `snowy-peaks.jpg` — Artem Makarov — https://www.pexels.com/photo/snow-covered-mountains-under-the-sky-14177818/
-- `cloud-sea.jpg` — Sarowar Hussain — https://www.pexels.com/photo/aerial-view-of-clouds-and-landscape-below-38351370/
-- `minimal-space.jpg` — David Yu — https://www.pexels.com/photo/gray-concrete-wall-2191622/
+- `autumn-forest.heic` — Dominik Gawlik — https://www.pexels.com/photo/dirt-road-in-autumn-23915520/
+- `desert-dunes.heic` — Stephen Leonardi — https://www.pexels.com/photo/majestic-sand-dunes-in-golden-evening-light-28638835/
+- `tropical-beach.heic` — Matheus Bertelli — https://www.pexels.com/photo/sunset-over-sea-near-shore-12446345/
+- `snowy-peaks.heic` — Artem Makarov — https://www.pexels.com/photo/snow-covered-mountains-under-the-sky-14177818/
+- `cloud-sea.heic` — Sarowar Hussain — https://www.pexels.com/photo/aerial-view-of-clouds-and-landscape-below-38351370/
+- `minimal-space.heic` — David Yu — https://www.pexels.com/photo/gray-concrete-wall-2191622/
 - `lavender-field.jpg` — Volker Meyer — https://www.pexels.com/photo/a-field-of-lavenders-in-bloom-8669165/
 - `waterfall-forest.jpg` — Miroslav Staševskij — https://www.pexels.com/photo/a-waterfalls-in-the-middle-of-green-trees-5046379/
-- `geometric-abstract.jpg` — Landiva Weber — https://www.pexels.com/photo/dynamic-abstract-art-with-vibrant-colors-33516646/
+- `geometric-abstract.heic` — Landiva Weber — https://www.pexels.com/photo/dynamic-abstract-art-with-vibrant-colors-33516646/
 
 ## Videos
 

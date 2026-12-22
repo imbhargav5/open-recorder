@@ -19,7 +19,7 @@ struct SourceSelectorWindowView: View {
         SourceSelectorCard(
             sourceTab: sourceSelector.sourceTabBinding,
             visibleTabs: sourceSelector.state.visibleTabs,
-            allSources: model.capture.sources,
+            capture: model.capture,
             selectedSourceID: sourceSelector.state.pendingSourceID,
             captureMode: model.captureMode,
             loadPhase: sourceSelector.state.loadPhase,
@@ -139,7 +139,7 @@ enum SourceSelectorTab: String, CaseIterable, Identifiable, Hashable {
 struct SourceSelectorCard: View {
     @Binding var sourceTab: SourceSelectorTab
     var visibleTabs: [SourceSelectorTab]
-    var allSources: [CaptureSource]
+    @ObservedObject var capture: CaptureController
     var selectedSourceID: String?
     var captureMode: CaptureMode
     var loadPhase: SourceSelectorLoadPhase = .loaded
@@ -151,11 +151,11 @@ struct SourceSelectorCard: View {
     private var sources: [CaptureSource] {
         switch sourceTab {
         case .screens:
-            allSources.filter { $0.kind == .display }
+            capture.sources.filter { $0.kind == .display }
         case .windows:
-            allSources.filter { $0.kind == .window }
+            capture.sources.filter { $0.kind == .window }
         case .area:
-            allSources.filter { $0.kind == .area }
+            capture.sources.filter { $0.kind == .area }
         }
     }
 
@@ -192,6 +192,7 @@ struct SourceSelectorCard: View {
                                 selectedSourceID: selectedSourceID,
                                 onSelectSource: onSelectSource
                             )
+                            .environmentObject(capture)
                         }
                     }
                 }
@@ -471,6 +472,9 @@ struct SourceTile: View {
 }
 
 struct SourceThumbnailPreview: View {
+    @EnvironmentObject private var capture: CaptureController
+    @State private var image: CGImage?
+
     var source: CaptureSource
     var isSelected: Bool
     var isHovering: Bool
@@ -482,9 +486,8 @@ struct SourceThumbnailPreview: View {
 
     var body: some View {
         ZStack {
-            if let thumbnail = source.thumbnailData,
-               let image = NSImage(data: thumbnail) {
-                Image(nsImage: image)
+            if let image {
+                Image(decorative: image, scale: 1)
                     .resizable()
                     .scaledToFit()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -510,6 +513,13 @@ struct SourceThumbnailPreview: View {
                 .padding(6)
             }
         }
+        .task(id: capture.previews?.id) {
+            image = nil
+            let preview = await capture.previews?.image(for: source)
+            guard !Task.isCancelled else { return }
+            image = preview
+        }
+        .onDisappear { image = nil }
         .aspectRatio(aspectRatio, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: Theme.radiusMd, style: .continuous))
         .overlay {

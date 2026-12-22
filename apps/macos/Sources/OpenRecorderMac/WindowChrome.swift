@@ -76,22 +76,18 @@ final class HUDPanelController {
     }
 
     func attach(model: AppModel) {
-        guard self.model !== model || panel == nil else {
-            if model.isHUDVisible {
-                show()
-            }
-            return
+        if self.model !== model {
+            hide()
+            panel?.close()
+            panel = nil
+            self.model = model
         }
-
-        panel?.close()
-        self.model = model
-        panel = makePanel(model: model)
-        if model.isHUDVisible {
-            show()
-        }
+        if model.isHUDVisible && !isPresented { show() }
     }
 
     func show() {
+        guard let model else { return }
+        if panel == nil { panel = makePanel(model: model) }
         guard let panel else { return }
         isPresented = true
         HUDWindowChrome.apply(to: panel)
