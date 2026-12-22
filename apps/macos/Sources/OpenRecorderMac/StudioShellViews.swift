@@ -12,6 +12,15 @@ struct StudioWindowView: View {
     var body: some View {
         let workspace = model.appShell.workspace(for: editorSession)
         StudioShell(editorSession: editorSession, workspace: workspace)
+            .alert("Check saved recording", isPresented: Binding(
+                get: { model.recordingNotice.map { $0.editorID == editorSession?.id } ?? false },
+                set: { if !$0, model.recordingNotice?.editorID == editorSession?.id { model.recordingNotice = nil } }
+            ), presenting: model.recordingNotice) { notice in
+                Button("Show in Finder") { model.reveal(notice.url.path) }
+                Button("OK", role: .cancel) {}
+            } message: { notice in
+                Text("\(notice.url.lastPathComponent)\n\n\(notice.message)")
+            }
             .alert("Couldn’t Save Changes", isPresented: workspace.autosaveRecoveryBinding) {
                 Button("Retry and Close") {
                     Task {

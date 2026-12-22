@@ -23,7 +23,7 @@ struct CaptureStudioView: View {
                 SourceSelectorCard(
                     sourceTab: sourceSelector.sourceTabBinding,
                     visibleTabs: sourceSelector.state.visibleTabs,
-                    allSources: model.capture.sources,
+                    capture: model.capture,
                     selectedSourceID: model.selectedSource?.id,
                     captureMode: model.captureMode,
                     loadPhase: sourceSelector.state.loadPhase,
