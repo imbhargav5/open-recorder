@@ -839,7 +839,7 @@ struct HUDModeSwitcher: View {
     private func modeButton(mode targetMode: CaptureMode, symbolName: String, help: String) -> some View {
         let isSelected = mode == targetMode
         return StudioButton(hitTarget: .rounded(Theme.radiusSm), help: help) {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+            withAnimation(Theme.modeTransition) {
                 mode = targetMode
             }
         } label: {
@@ -1148,6 +1148,7 @@ enum Theme {
     static let iconLg: CGFloat = 18
 
     // Butter-Smooth Motion Animations
+    static let modeTransition: Animation = .snappy(duration: 0.16)
     static let springFast: Animation   = .spring(response: 0.22, dampingFraction: 0.84)
     static let springSmooth: Animation = .spring(response: 0.32, dampingFraction: 0.80)
     static let springBouncy: Animation = .spring(response: 0.38, dampingFraction: 0.74)

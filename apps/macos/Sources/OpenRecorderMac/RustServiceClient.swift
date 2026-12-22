@@ -144,11 +144,13 @@ struct RustServiceClient: Sendable {
         let fileManager = FileManager.default
         let currentDirectory = URL(fileURLWithPath: fileManager.currentDirectoryPath)
         let candidates = [
+            // Launch the service built for this app even when the working
+            // directory contains binaries from another checkout.
+            Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/open-recorder-service"),
+            Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/open-recorder-service"),
             currentDirectory.appendingPathComponent("../rust-service/target/debug/open-recorder-service"),
             currentDirectory.appendingPathComponent("apps/rust-service/target/debug/open-recorder-service"),
-            currentDirectory.appendingPathComponent("../../apps/rust-service/target/debug/open-recorder-service"),
-            Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/open-recorder-service"),
-            Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/open-recorder-service")
+            currentDirectory.appendingPathComponent("../../apps/rust-service/target/debug/open-recorder-service")
         ]
 
         return candidates.first { fileManager.isExecutableFile(atPath: $0.standardizedFileURL.path) }?

@@ -6,6 +6,17 @@ final class TimelineAudioWaveformTests: XCTestCase {
     func testNoAudioWaveformHasNoSamples() {
         XCTAssertFalse(TimelineAudioWaveform.none.isAvailable)
         XCTAssertTrue(TimelineAudioWaveform.none.samples.isEmpty)
+        XCTAssertTrue(TimelineWaveformPreview.resample(samples: [], count: 120).isEmpty)
+    }
+
+    func testSplitClipUsesOnlyItsOwnAudioSamples() {
+        let samples = [1.0, 0.0, 0.25, 0.8, 1.0]
+        let slice = samples[1..<4]
+        let levels = TimelineWaveformPreview.resample(samples: slice, count: 6)
+        XCTAssertEqual(levels.count, 6)
+        XCTAssertEqual(levels[0], 0.10)
+        XCTAssertEqual(levels[5], pow(0.8, 0.58), accuracy: 0.0001)
+        XCTAssertEqual(TimelineWaveformPreview.resample(samples: slice, count: 1), [levels[5]])
     }
 
     func testAvailableWaveformClampsSamples() {

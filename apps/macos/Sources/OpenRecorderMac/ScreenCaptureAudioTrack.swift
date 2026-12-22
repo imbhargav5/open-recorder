@@ -1,5 +1,6 @@
 @preconcurrency import AVFoundation
 @preconcurrency import ScreenCaptureKit
+import Darwin
 import Foundation
 
 /// Records one ScreenCaptureKit audio source using its actual format description.
@@ -10,6 +11,9 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
     let audioURL: URL
     let reportURL: URL
     let outputType: SCStreamOutputType
+    let recoveryOnly: Bool
+    private let createdTemporaryDirectory: Bool
+    private let firstSamples = CaptureSignal<Void>()
     private var firstDate: Date?
     private var writer: AVAssetWriter?
     private var input: AVAssetWriterInput?
@@ -17,7 +21,14 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
     private var lastEnd: CMTime?
     private var sampleCount = 0
     private var droppedBuffers = 0
-    private var failure: String?
+    private var failure: String? {
+        didSet {
+            if let failure {
+                firstSamples.resolve(.failure(NSError(domain: "OpenRecorderAudio", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: failure])))
+            }
+        }
+    }
     private var format: AudioStreamBasicDescription?
     private var closed = false
     private var pending: [CMSampleBuffer] = []
@@ -26,13 +37,25 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
     private var finalizing = false
     private var finishWaiters: [CheckedContinuation<Void, Never>] = []
 
-    init(directory: URL, name: String, outputType: SCStreamOutputType) throws {
+    init(directory: URL, name: String, outputType: SCStreamOutputType, recoveryOnly: Bool = false) throws {
         self.outputType = outputType
+        self.recoveryOnly = recoveryOnly
+        createdTemporaryDirectory = recoveryOnly && !FileManager.default.fileExists(atPath: directory.path)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let base = directory.appendingPathComponent(name + "-" + UUID().uuidString)
-        audioURL = base.appendingPathExtension("mov")
+        audioURL = base.appendingPathExtension(recoveryOnly ? "m4a" : "mov")
         reportURL = base.appendingPathExtension("json")
         super.init()
+    }
+
+    func discardTemporaryBackup() {
+        guard recoveryOnly else { return }
+        try? FileManager.default.removeItem(at: audioURL)
+        if createdTemporaryDirectory {
+            // Only remove an empty directory we created. Another capture may
+            // already have placed its own files alongside this one.
+            _ = rmdir(audioURL.deletingLastPathComponent().path)
+        }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
@@ -52,22 +75,31 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
         do {
             if writer == nil {
                 format = asbd
-                let writer = try AVAssetWriter(outputURL: audioURL, fileType: .mov)
+                let writer = try AVAssetWriter(outputURL: audioURL, fileType: recoveryOnly ? .m4a : .mov)
                 // Scarlett sends signed 24-bit samples in 32-bit aligned slots.
                 // Pass those samples through untouched: AVAssetWriter's PCM
                 // float converter truncates their frames and corrupts values.
                 let aligned24In32 = asbd.mBitsPerChannel == 24 &&
                     asbd.mBytesPerFrame == asbd.mChannelsPerFrame * 4 &&
                     asbd.mFormatFlags & kAudioFormatFlagIsPacked == 0
-                let outputSettings: [String: Any]? = aligned24In32 ? nil : [
-                    AVFormatIDKey: kAudioFormatLinearPCM,
-                    AVSampleRateKey: asbd.mSampleRate,
-                    AVNumberOfChannelsKey: Int(asbd.mChannelsPerFrame),
-                    AVLinearPCMBitDepthKey: 32,
-                    AVLinearPCMIsFloatKey: true,
-                    AVLinearPCMIsBigEndianKey: false,
-                    AVLinearPCMIsNonInterleaved: false
-                ]
+                let outputSettings: [String: Any]?
+                if recoveryOnly {
+                    // System-only recovery is temporary. Avoid writing a second
+                    // uncompressed 48 kHz stereo track for the entire session.
+                    outputSettings = [
+                        AVFormatIDKey: kAudioFormatMPEG4AAC, AVEncoderBitRateKey: 192_000,
+                        AVSampleRateKey: asbd.mSampleRate, AVNumberOfChannelsKey: Int(asbd.mChannelsPerFrame)
+                    ]
+                } else if aligned24In32 {
+                    outputSettings = nil
+                } else {
+                    outputSettings = [
+                        AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: asbd.mSampleRate,
+                        AVNumberOfChannelsKey: Int(asbd.mChannelsPerFrame), AVLinearPCMBitDepthKey: 32,
+                        AVLinearPCMIsFloatKey: true, AVLinearPCMIsBigEndianKey: false,
+                        AVLinearPCMIsNonInterleaved: false
+                    ]
+                }
                 let input = AVAssetWriterInput(mediaType: .audio, outputSettings: outputSettings,
                                                sourceFormatHint: description)
                 input.expectsMediaDataInRealTime = true
@@ -111,6 +143,7 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
                 pendingFrames = 0
                 break
             }
+            if sampleCount == 0 { firstSamples.resolve(.success(())) }
             sampleCount += frames
             lastEnd = buffer.presentationTimeStamp + CMTime(seconds: Double(frames) / (format?.mSampleRate ?? 48_000),
                 preferredTimescale: 1_000_000_000)
@@ -131,8 +164,20 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
             sampleQueue.async {
                 if self.finalizing && self.finishWaiters.isEmpty { continuation.resume(); return }
                 self.finishWaiters.append(continuation)
+                guard !self.closed else { return }
                 self.closed = true
                 self.drainPending()
+                // A stalled input can stay unready forever after the last
+                // sample. No more samples will arrive to trip the backlog cap.
+                self.sampleQueue.asyncAfter(deadline: .now() + 30) { [weak self] in
+                    guard let self, !self.finishWaiters.isEmpty else { return }
+                    self.failure = "Audio storage did not finish in time. The original capture has been preserved."
+                    self.droppedBuffers += self.pending.count
+                    self.pending.removeAll()
+                    self.pendingFrames = 0
+                    self.finalizeIfReady()
+                    self.completeFinish()
+                }
             }
         }
     }
@@ -153,7 +198,8 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
     }
 
     private func completeFinish() {
-        writeReport()
+        guard !finishWaiters.isEmpty else { return }
+        if !recoveryOnly { writeReport() }
         let waiters = finishWaiters
         finishWaiters.removeAll()
         for waiter in waiters { waiter.resume() }
@@ -162,23 +208,13 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
     struct Result: Sendable {
         let url: URL
         let startedAt: Date
+        var outputType: SCStreamOutputType = .audio
     }
 
     func waitForFirstSamples() async throws {
-        for _ in 0..<200 {
-            let ready: Bool = try await withCheckedThrowingContinuation { continuation in
-                sampleQueue.async {
-                    if let failure = self.failure {
-                        continuation.resume(throwing: NSError(domain: "OpenRecorderAudio", code: 1,
-                            userInfo: [NSLocalizedDescriptionKey: failure]))
-                    } else { continuation.resume(returning: self.sampleCount > 0) }
-                }
-            }
-            if ready { return }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        throw NSError(domain: "OpenRecorderAudio", code: 2, userInfo: [NSLocalizedDescriptionKey:
+        let error = NSError(domain: "OpenRecorderAudio", code: 2, userInfo: [NSLocalizedDescriptionKey:
             "ScreenCaptureKit is not delivering audio from the selected input. Recording was stopped; check the selected microphone and try a short test."])
+        try await firstSamples.wait(timeout: .seconds(2), failure: error)
     }
 
     func result() async throws -> Result {
@@ -191,7 +227,8 @@ final class ScreenCaptureAudioTrack: NSObject, SCStreamOutput, @unchecked Sendab
                     continuation.resume(throwing: NSError(domain: "OpenRecorderAudio", code: 2,
                         userInfo: [NSLocalizedDescriptionKey: "ScreenCaptureKit did not deliver audio samples. The video and any audio sources have been preserved."]))
                 } else {
-                    continuation.resume(returning: Result(url: self.audioURL, startedAt: self.firstDate!))
+                    continuation.resume(returning: Result(url: self.audioURL, startedAt: self.firstDate!,
+                                                         outputType: self.outputType))
                 }
             }
         }
