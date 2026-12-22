@@ -1023,12 +1023,6 @@ enum PreviewPlaybackSpeedSelection {
     }
 }
 
-struct ClipWaveformTextureView: View {
-    var body: some View {
-        TimelineWaveformPreview(samples: [])
-    }
-}
-
 struct TimelineClipRow: View {
     var videoURL: URL?
     var duration: Double
@@ -1193,8 +1187,9 @@ struct TimelineClipRow: View {
                 y: 1
             )
             .overlay(alignment: .bottom) {
-                if !isDeleted {
-                    TimelineWaveformPreview(samples: waveformSamples(for: segment) ?? (waveformSamples ?? []))
+                if !isDeleted, let samples = waveformSamples(for: segment) {
+                    TimelineWaveformPreview(samples: samples)
+                        .equatable()
                         .frame(height: 24)
                         .padding(.horizontal, 8)
                         .padding(.bottom, 6)
@@ -1233,7 +1228,7 @@ struct TimelineClipRow: View {
             .padding(.horizontal, 2)
     }
 
-    private func waveformSamples(for segment: TimelineClipSegment) -> [Double]? {
+    private func waveformSamples(for segment: TimelineClipSegment) -> ArraySlice<Double>? {
         guard let fullSamples = waveformSamples, !fullSamples.isEmpty, duration > 0 else {
             return nil
         }
@@ -1242,7 +1237,7 @@ struct TimelineClipRow: View {
         let endRatio = max(startRatio, min(segment.end / duration, 1.0))
         let startIdx = min(Int(startRatio * Double(totalCount)), totalCount - 1)
         let endIdx = min(max(startIdx + 1, Int(endRatio * Double(totalCount))), totalCount)
-        return Array(fullSamples[startIdx..<endIdx])
+        return fullSamples[startIdx..<endIdx]
     }
 
     private func isDeleted(_ segment: TimelineClipSegment) -> Bool {
@@ -1328,8 +1323,8 @@ struct TimelineResizeHandle: View {
     }
 }
 
-struct TimelineWaveformPreview: View {
-    var samples: [Double]
+struct TimelineWaveformPreview: View, Equatable {
+    var samples: ArraySlice<Double>
 
     var body: some View {
         GeometryReader { proxy in
@@ -1338,15 +1333,15 @@ struct TimelineWaveformPreview: View {
             let barSpacing: CGFloat = 1.6
             let totalStep = barWidth + barSpacing
             let barCount = max(1, Int(width / totalStep))
-            let downsampled = resample(samples: samples, count: barCount)
+            let downsampled = Self.resample(samples: samples, count: barCount)
 
             Canvas { context, size in
                 let midY = size.height / 2
                 let maxH = size.height - 4
 
                 // Pass 1: Soft peak glow behind loud/tallest bars
-                for i in 0..<barCount {
-                    let amp = CGFloat(i < downsampled.count ? downsampled[i] : 0.2)
+                for (i, value) in downsampled.enumerated() {
+                    let amp = CGFloat(value)
                     if amp > 0.48 {
                         let peakIntensity = (amp - 0.48) / 0.52 // 0.0 to 1.0
                         let barH = max(3.0, amp * maxH)
@@ -1365,8 +1360,8 @@ struct TimelineWaveformPreview: View {
                 // Pass 2: Main waveform bars using existing Theme.accent design token
                 let barShading = GraphicsContext.Shading.color(Theme.accent)
 
-                for i in 0..<barCount {
-                    let amp = CGFloat(i < downsampled.count ? downsampled[i] : 0.2)
+                for (i, value) in downsampled.enumerated() {
+                    let amp = CGFloat(value)
                     let barH = max(3.0, amp * maxH)
                     let x = CGFloat(i) * totalStep
                     let rect = CGRect(
@@ -1383,35 +1378,14 @@ struct TimelineWaveformPreview: View {
         .allowsHitTesting(false)
     }
 
-    private func resample(samples: [Double], count: Int) -> [Double] {
-        guard count > 0 else { return [] }
-        guard !samples.isEmpty else {
-            // Organic audio rhythm pattern when audio track is silent or loading
-            return (0..<count).map { i in
-                let t = Double(i)
-                let wave1 = sin(t * 0.24) * 0.38
-                let wave2 = cos(t * 0.08) * 0.32
-                let wave3 = sin(t * 0.62) * 0.18
-                let combined = abs(wave1 + wave2 + wave3) + 0.12
-                return min(max(combined, 0.10), 0.92)
-            }
-        }
+    nonisolated static func resample(samples: ArraySlice<Double>, count: Int) -> [Double] {
+        guard count > 0, !samples.isEmpty else { return [] }
         let step = Double(samples.count) / Double(count)
         return (0..<count).map { i in
-            let startIdx = Int(Double(i) * step)
-            let endIdx = min(Int(Double(i + 1) * step), samples.count)
-            if startIdx < endIdx {
-                var maxVal = 0.0
-                for j in startIdx..<endIdx {
-                    maxVal = max(maxVal, samples[j])
-                }
-                let shaped = pow(maxVal, 0.58)
-                return max(0.10, min(shaped, 1.0))
-            } else if startIdx < samples.count {
-                let shaped = pow(samples[startIdx], 0.58)
-                return max(0.10, min(shaped, 1.0))
-            }
-            return 0.10
+            let start = samples.startIndex + Int(Double(i) * step)
+            let end = min(samples.endIndex, max(start + 1, samples.startIndex + Int(Double(i + 1) * step)))
+            let peak = max(0, samples[start..<end].max() ?? 0)
+            return max(0.10, min(pow(peak, 0.58), 1.0))
         }
     }
 }

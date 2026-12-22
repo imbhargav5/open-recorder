@@ -25,9 +25,6 @@ final class CaptureAudioFeedback {
     private var globalKeyMonitor: Any?
     private var localKeyMonitor: Any?
 
-    private let clickSoundData: Data?
-    private let keystrokeSoundData: Data?
-
     private var clickPlayers: [AVAudioPlayer] = []
     private let clickPoolSize = 4
     private var clickPoolIndex = 0
@@ -36,30 +33,19 @@ final class CaptureAudioFeedback {
     private let keystrokePoolSize = 6
     private var keystrokePoolIndex = 0
 
-    // MARK: - Init
-
-    init() {
-        clickSoundData = CaptureAudioFeedback.generateClickWAV()
-        keystrokeSoundData = CaptureAudioFeedback.generateKeystrokeWAV()
-        preparePlayers()
+    var isMonitoring: Bool {
+        globalMouseMonitor != nil || localMouseMonitor != nil || globalKeyMonitor != nil || localKeyMonitor != nil
     }
 
-    // MARK: - Public API
-
     func startMonitoring() {
+        removeMonitors()
         guard mouseClickSoundsEnabled || keyboardSoundsEnabled else { return }
+        preparePlayers()
         installMonitors()
     }
 
     func stopMonitoring() {
         removeMonitors()
-    }
-
-    func refreshMonitors() {
-        removeMonitors()
-        if mouseClickSoundsEnabled || keyboardSoundsEnabled {
-            installMonitors()
-        }
     }
 
     // MARK: - Monitor installation
@@ -116,7 +102,7 @@ final class CaptureAudioFeedback {
     // MARK: - Player preparation
 
     private func preparePlayers() {
-        if let data = clickSoundData {
+        if mouseClickSoundsEnabled, clickPlayers.isEmpty, let data = Self.generateClickWAV() {
             for _ in 0..<clickPoolSize {
                 if let p = try? AVAudioPlayer(data: data) {
                     p.prepareToPlay()
@@ -125,7 +111,7 @@ final class CaptureAudioFeedback {
                 }
             }
         }
-        if let data = keystrokeSoundData {
+        if keyboardSoundsEnabled, keystrokePlayers.isEmpty, let data = Self.generateKeystrokeWAV() {
             for _ in 0..<keystrokePoolSize {
                 if let p = try? AVAudioPlayer(data: data) {
                     p.prepareToPlay()

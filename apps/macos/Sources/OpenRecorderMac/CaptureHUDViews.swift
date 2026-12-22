@@ -40,8 +40,8 @@ struct CaptureHUD: View {
                 NSApp.terminate(nil)
             }
         }
-        .animation(.spring(response: 0.35, dampingFraction: 0.82), value: model.captureMode)
-        .animation(.spring(response: 0.35, dampingFraction: 0.82), value: isRecordingActive)
+        .animation(Theme.modeTransition, value: model.captureMode)
+        .animation(Theme.modeTransition, value: isRecordingActive)
         .environment(\.layoutDirection, .leftToRight)
         .flipsForRightToLeftLayoutDirection(false)
     }

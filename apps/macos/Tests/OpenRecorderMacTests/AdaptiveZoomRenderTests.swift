@@ -42,6 +42,8 @@ final class AdaptiveZoomRenderTests: XCTestCase {
         cropped.cropSelection = VideoCropSelection(normalizedRect: CGRect(x: 0.15, y: 0.1, width: 0.7, height: 0.8))
         var portrait = cropped
         portrait.aspectPreset = .vertical
+        var fittedPortrait = portrait
+        fittedPortrait.cropFraming = .fitAndCenter
         var square = padded
         square.aspectPreset = .square
         var inset = wallpaper
@@ -61,6 +63,7 @@ final class AdaptiveZoomRenderTests: XCTestCase {
             ("blurred-gradient", blurredGradient, [click(220, 180, 1000)]),
             ("cropped", cropped, [click(320, 120, 1000)]),
             ("portrait", portrait, [click(320, 120, 1000)]),
+            ("portrait-fit", fittedPortrait, [click(320, 120, 1000)]),
             ("square", square, [click(320, 120, 1000)]),
             ("pan-inset", inset, [click(220, 180, 1000), click(340, 180, 2200), click(450, 180, 3300)]),
             ("camera-fixed", camera, [click(220, 180, 1000)]),
@@ -112,8 +115,14 @@ final class AdaptiveZoomRenderTests: XCTestCase {
                 XCTAssertGreaterThan(image.width, 0)
                 if !name.hasPrefix("camera") {
                     let size = CGSize(width: image.width, height: image.height)
-                    let crop = options.cropSelection ?? VideoCropSelection()
                     let sourceSize = CGSize(width: 640, height: 360)
+                    // The editor centers and trims the source for fixed aspect
+                    // ratios. Compare markers against the visible crop.
+                    let selection = options.cropSelection ?? .fullFrame
+                    let aspect = options.aspectPreset.aspectRatio(for: selection, sourceSize: sourceSize)
+                    let crop = options.cropFraming == .trimToFill
+                        ? selection.centeredCrop(toAspectRatio: aspect, in: sourceSize)
+                        : selection
                     let frame = PreviewStageLayout.recordingFrameRect(forAspectRatio: crop.previewAspectRatio(in: sourceSize),
                         in: size, paddingValue: options.styling.paddingRatio * 500)
                     let effect = edits.activeZoomEffect(at: seconds)
@@ -130,6 +139,10 @@ final class AdaptiveZoomRenderTests: XCTestCase {
                         let placed = CGPoint(x: geometry.contentRect.minX + (point.x - cropRect.minX) / cropRect.width * geometry.contentRect.width,
                             y: geometry.contentRect.minY + (point.y - cropRect.minY) / cropRect.height * geometry.contentRect.height)
                         let expected = placed.applying(transform)
+                        if name == "portrait", marker == "red", seconds == 0 {
+                            XCTAssertFalse(cropRect.contains(point))
+                            XCTAssertNil(markerCenter(image, green: false), "Trimmed marker should be offscreen")
+                        }
                         // Only compare markers fully inside the visible frame.
                         if CGRect(origin: .zero, size: size).insetBy(dx: 24, dy: 24).contains(expected) {
                             let actual = try XCTUnwrap(markerCenter(image, green: marker == "green"), "\(name) \(marker)")
